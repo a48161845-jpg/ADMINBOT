@@ -7,3 +7,6 @@ Pillow>=10.0
 telethon>=1.36
 # необязательно: локальный OCR (дополнительно нужен установленный tesseract-ocr)
 # pytesseract>=0.3.10
+
+# QR-вход Telegram для модуля Leads
+qrcode[pil]>=7.4
