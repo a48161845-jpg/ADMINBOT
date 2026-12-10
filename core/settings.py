@@ -3,7 +3,7 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Set
+from typing import List, Set
 
 from dotenv import load_dotenv
 
@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 class Settings:
     token: str
     admin_ids: Set[int] = field(default_factory=set)
+    admin_list: List[int] = field(default_factory=list)   # в порядке из .env; первый = главный админ
     data_dir: Path = Path("data")
     modules_dir: Path = Path("modules")
     disabled_modules: Set[str] = field(default_factory=set)
@@ -26,9 +27,13 @@ class Settings:
             raise SystemExit("Не задан BOT_TOKEN (токен от @BotFather) — см. .env.example")
 
         admins = set()
+        ordered: List[int] = []
         for raw in os.environ.get("ADMIN_IDS", "").replace(",", " ").split():
             try:
-                admins.add(int(raw))
+                value = int(raw)
+                admins.add(value)
+                if value not in ordered:
+                    ordered.append(value)
             except ValueError:
                 raise SystemExit(f"ADMIN_IDS: «{raw}» — не числовой Telegram ID")
 
@@ -41,6 +46,7 @@ class Settings:
         return cls(
             token=token,
             admin_ids=admins,
+            admin_list=ordered,
             data_dir=Path(os.environ.get("DATA_DIR", "data")),
             disabled_modules=disabled,
             log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),

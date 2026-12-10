@@ -1,4 +1,4 @@
-"""Встроенные команды ядра: /start, /help, /modules, /cfg."""
+"""Встроенные команды ядра: /start, /help, /modules, /cfg, /stats."""
 
 import logging
 from typing import List
@@ -7,17 +7,20 @@ from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import BotCommand, Message
 
+from .botconfig import BotConfig
+from .cfgui import show_value as _show
 from .loader import DENIED, ModuleManager
 from .utils import COMMAND_PREFIXES, escape_html, get_args_raw
 from .validators import ValidationError
 
 logger = logging.getLogger(__name__)
 
-CORE_COMMANDS = {"start", "help", "modules", "cfg"}
+CORE_COMMANDS = {"start", "help", "modules", "cfg", "stats"}
 
 CFG_USAGE = (
-    "⚙️ <b>Настройки модулей</b>\n\n"
-    "<code>/cfg</code> — список модулей с настройками\n"
+    "⚙️ <b>Настройки</b>\n\n"
+    "<code>/cfg</code> — панель с кнопками (в личке с ботом)\n"
+    "<code>/cfg Бот</code> — общие настройки бота (так же, как у модулей)\n"
     "<code>/cfg Модуль</code> — все настройки модуля\n"
     "<code>/cfg Модуль ключ</code> — одна настройка\n"
     "<code>/cfg Модуль ключ значение</code> — изменить\n"
@@ -32,16 +35,6 @@ def _split1(text: str):
     return (parts[0] if parts else ""), (parts[1] if len(parts) > 1 else "")
 
 
-def _show(cv, value) -> str:
-    if cv.validator.hidden:
-        return "<i>задано</i>" if value else "<i>не задано</i>"
-    if isinstance(value, (list, tuple)):
-        return "\n" + "\n".join(f"  • <code>{escape_html(v)}</code>" for v in value) if value else "<i>пусто</i>"
-    if value == "":
-        return "<i>пусто</i>"
-    return f"<code>{escape_html(value)}</code>"
-
-
 def core_commands() -> List[BotCommand]:
     return [
         BotCommand(command="start", description="О боте"),
@@ -49,10 +42,17 @@ def core_commands() -> List[BotCommand]:
     ]
 
 
-def build_router(manager: ModuleManager) -> Router:
+def build_router(manager: ModuleManager, botcfg: BotConfig, open_panel) -> Router:
     router = Router(name="core")
 
+    class _BotTarget:
+        """Общие настройки бота выглядят для /cfg как обычный модуль."""
+        name = "Бот"
+        instance = type("I", (), {"config": botcfg.config})()
+
     def find_module(name: str):
+        if name.lower() in ("бот", "bot"):
+            return _BotTarget
         for loaded in manager.modules.values():
             if loaded.name.lower() == name.lower():
                 return loaded
@@ -63,7 +63,7 @@ def build_router(manager: ModuleManager) -> Router:
         await message.reply(
             "👋 Привет! Я бот с модулями.\n"
             "Команды всех модулей — /help.\n"
-            "Если у меня включены автоответы, просто пиши в чате как обычно."
+            "Проценты по отчёту: ответь на отчёт командой <code>.%</code>."
         )
 
     @router.message(Command("help", prefix=COMMAND_PREFIXES))
@@ -118,10 +118,16 @@ def build_router(manager: ModuleManager) -> Router:
         raw = get_args_raw(message)
 
         if not raw:
+            if message.chat.type == "private":
+                await open_panel(message)
+                return
             configurable = [m.name for m in manager.modules.values()
                             if getattr(m.instance, "config", None) is not None]
             listing = "\n".join(f"• <code>{escape_html(n)}</code>" for n in configurable) or "нет"
-            await message.reply(CFG_USAGE + "\n\n<b>Модули с настройками:</b>\n" + listing)
+            await message.reply(
+                "⚙️ Панель с кнопками открывается в <b>личке с ботом</b>: напиши ему /cfg.\n\n"
+                + CFG_USAGE + "\n\n<b>Модули с настройками:</b>\n" + listing
+            )
             return
 
         head, rest = _split1(raw)
@@ -161,6 +167,10 @@ def build_router(manager: ModuleManager) -> Router:
 
         cv = next(c for c in config.definitions() if c.key == key)
 
+        if cv.main_only and not botcfg.is_main(message.from_user.id):
+            await message.reply("🔒 Эту настройку может менять только главный админ.")
+            return
+
         if reset:
             config.reset(key)
             await message.reply(f"↩️ <b>{escape_html(key)}</b> сброшено: {_show(cv, config[key])}")
@@ -191,5 +201,46 @@ def build_router(manager: ModuleManager) -> Router:
             return
 
         await message.reply(f"✅ <b>{escape_html(key)}</b> = {_show(cv, config[key])}")
+
+    @router.message(Command("stats", prefix=COMMAND_PREFIXES))
+    async def stats(message: Message):
+        if not await manager.has_access(message, "owner"):
+            await message.reply(DENIED)
+            return
+
+        users = botcfg.users()
+        pm = [u for u in users.values() if u.get("pm") and not u.get("blocked")]
+        lines = [
+            "📊 <b>Статистика бота</b>",
+            f"Пользователей: <b>{len(users)}</b>, доступны для рассылки в ЛС: <b>{len(pm)}</b>",
+        ]
+
+        top = sorted(users.items(), key=lambda kv: kv[1].get("uses", 0), reverse=True)[:10]
+        top = [(uid, u) for uid, u in top if u.get("uses", 0) > 0]
+        if top:
+            lines.append("\n🏆 <b>Кто чаще всего пользуется ботом</b> (команды):")
+            for i, (uid, u) in enumerate(top, 1):
+                uname = f" @{escape_html(u['username'])}" if u.get("username") else ""
+                lines.append(
+                    f"{i}. <a href=\"tg://user?id={uid}\">{escape_html(u.get('name') or uid)}</a>{uname} — {u['uses']}"
+                )
+
+        cmds = sorted(botcfg.command_usage().items(), key=lambda kv: kv[1], reverse=True)[:8]
+        if cmds:
+            lines.append("\n⌨️ <b>Популярные команды</b>")
+            lines.append(", ".join(f"/{escape_html(n)} — {c}" for n, c in cmds))
+
+        for loaded in manager.modules.values():
+            try:
+                extra = loaded.instance.stats_text()
+            except Exception:
+                logger.exception("stats_text упал у %s", loaded.name)
+                continue
+            if extra:
+                lines.append("\n" + extra)
+
+        text = "\n".join(lines)
+        for i in range(0, len(text), 4000):
+            await message.reply(text[i:i + 4000])
 
     return router

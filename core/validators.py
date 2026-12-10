@@ -1,5 +1,6 @@
 """Валидаторы значений настроек (аналог hikka loader.validators)."""
 
+import re
 from typing import Any, List, Optional
 
 
@@ -103,6 +104,41 @@ class Series(Validator):
         if not isinstance(value, (list, tuple)):
             raise ValidationError("ожидается список")
         return [str(item).strip() for item in value if str(item).strip()]
+
+
+class IdSeries(Series):
+    """Список ID чатов/пользователей или @username. Разделители: перевод строки, пробел, запятая."""
+
+    kind = "список ID / @username (по одному в строке)"
+
+    def __init__(self, numeric_only: bool = False):
+        self.numeric_only = numeric_only
+        if numeric_only:
+            self.kind = "список числовых ID (по одному в строке)"
+
+    def validate(self, value):
+        if isinstance(value, str):
+            value = re.split(r"[\s,;]+", value.strip())
+        if not isinstance(value, (list, tuple)):
+            raise ValidationError("ожидается список")
+
+        result: List[str] = []
+        for raw in value:
+            item = str(raw).strip()
+            if not item:
+                continue
+            link = re.match(r"^(?:https?://)?t\.me/([A-Za-z0-9_]{4,})/?$", item)
+            if link:
+                item = "@" + link.group(1)
+            if re.fullmatch(r"-?\d+", item):
+                norm = str(int(item))
+            elif not self.numeric_only and re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,}", item):
+                norm = "@" + item.lstrip("@")
+            else:
+                raise ValidationError(f"«{item}» не похоже на {'числовой ID' if self.numeric_only else 'ID или @username'}")
+            if norm not in result:
+                result.append(norm)
+        return result
 
 
 class Hidden(Validator):

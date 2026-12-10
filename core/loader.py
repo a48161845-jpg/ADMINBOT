@@ -7,11 +7,12 @@ import logging
 import pkgutil
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from aiogram import Bot, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import Command
-from aiogram.types import BotCommand, BotCommandScopeDefault, Message
+from aiogram.types import BotCommand, BotCommandScopeDefault, CallbackQuery, Message, User, Chat
 
 from .module import Module
 from .storage import Storage
@@ -29,6 +30,7 @@ class LoadedModule:
     commands: List[dict]
     watchers: List[str]
     source: str
+    callbacks: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -39,6 +41,8 @@ class ModuleManager:
     disabled: Set[str] = field(default_factory=set)
     modules: Dict[str, LoadedModule] = field(default_factory=dict)
     failed: Dict[str, str] = field(default_factory=dict)
+    botcfg: object = None
+    data_dir: Path = Path("data")
     _command_owner: Dict[str, str] = field(default_factory=dict)
 
     # ------------------------------------------------------------ поиск
@@ -94,18 +98,22 @@ class ModuleManager:
             instance: Module = cls()
             instance.bot = self.bot
             instance.admin_ids = self.admin_ids
+            instance.storage = self.storage
+            instance.botcfg = self.botcfg
+            instance.data_dir = self.data_dir
             instance.db = self.storage.namespace(name)
 
             if getattr(instance, "config", None) is not None:
                 instance.config.bind(instance.db, name)
 
             commands, watchers = cls.collect()
+            callbacks = cls.collect_callbacks()
         except Exception as exc:
             logger.exception("Не удалось создать модуль %s", name)
             self.failed[name] = f"{type(exc).__name__}: {exc}"
             return
 
-        self.modules[name] = LoadedModule(instance, name, commands, watchers, source)
+        self.modules[name] = LoadedModule(instance, name, commands, watchers, source, callbacks)
 
     # ------------------------------------------------------ регистрация
     def register(self, router: Router, reserved: Set[str]) -> None:
@@ -130,6 +138,12 @@ class ModuleManager:
                 handler = self._make_command_handler(loaded, cmd)
                 router.message.register(handler, Command(*names, prefix=COMMAND_PREFIXES))
 
+            for cb in loaded.callbacks:
+                router.callback_query.register(
+                    self._make_callback_handler(loaded, cb),
+                    F.data.startswith(cb["prefix"] + ":"),
+                )
+
         router.message.register(self._dispatch_watchers)
 
     def _make_command_handler(self, loaded: LoadedModule, cmd: dict):
@@ -152,23 +166,44 @@ class ModuleManager:
 
         return handler
 
+    def _make_callback_handler(self, loaded: LoadedModule, cb: dict):
+        method = getattr(loaded.instance, cb["attr"])
+        access = cb["access"]
+
+        async def handler(call: CallbackQuery):
+            chat = call.message.chat if call.message else None
+            if not await self.has_access_user(call.from_user, chat, access):
+                await call.answer("⛔ Нет доступа", show_alert=True)
+                return
+            try:
+                await method(call)
+            except Exception:
+                logger.exception("Ошибка callback %s модуля %s", cb["prefix"], loaded.name)
+                try:
+                    await call.answer("❌ Внутренняя ошибка", show_alert=True)
+                except Exception:
+                    pass
+
+        return handler
+
     async def has_access(self, message: Message, access: str) -> bool:
+        return await self.has_access_user(message.from_user, message.chat, access)
+
+    async def has_access_user(self, user: Optional[User], chat: Optional[Chat], access: str) -> bool:
         if access == "all":
             return True
-
-        user = message.from_user
         if user is None:
             return False
         if user.id in self.admin_ids:
             return True
-        if access == "owner":
+        if access == "owner" or chat is None:
             return False
 
         # chat_admin: админ группы (в личке с ботом — сам пользователь)
-        if message.chat.type == "private":
+        if chat.type == "private":
             return True
         try:
-            member = await self.bot.get_chat_member(message.chat.id, user.id)
+            member = await self.bot.get_chat_member(chat.id, user.id)
             return member.status in ("creator", "administrator")
         except Exception:
             return False

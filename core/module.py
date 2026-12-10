@@ -37,6 +37,22 @@ def command(
     return decorator
 
 
+def callback(prefix: str, *, access: str = "all") -> Callable:
+    """Обработчик нажатий inline-кнопок: вызывается для callback_data вида «prefix:...».
+
+    Метод получает aiogram.types.CallbackQuery. Префикс должен быть уникальным
+    (например, короткое имя модуля)."""
+
+    if access not in ACCESS_LEVELS:
+        raise ValueError(f"access должен быть одним из {ACCESS_LEVELS}")
+
+    def decorator(func: Callable) -> Callable:
+        func._callback_meta = {"prefix": prefix, "access": access}  # type: ignore[attr-defined]
+        return func
+
+    return decorator
+
+
 def watcher() -> Callable:
     """Метод вызывается для КАЖДОГО входящего сообщения (текст, фото и т.д.),
     которое не было обработано как команда. Нужен для автоответов."""
@@ -65,13 +81,20 @@ class Module:
     config: ModuleConfig
     bot: Bot
     db: ModuleDB
-    admin_ids: Set[int]
+    admin_ids: Set[int]          # живой набор: ADMIN_IDS из .env + админы из настроек бота
+    storage: Any                 # общее хранилище (для служебных пространств имён)
+    botcfg: Any                  # core.botconfig.BotConfig: реестр пользователей, права
+    data_dir: Any                # папка данных (pathlib.Path)
 
     async def on_load(self) -> None:
         """Вызывается один раз при старте бота, когда всё уже подключено."""
 
     async def on_unload(self) -> None:
         """Вызывается при остановке бота."""
+
+    def stats_text(self) -> Optional[str]:
+        """Текст для общей команды /stats (HTML). None — модулю нечего показать."""
+        return None
 
     # ------------------------------------------------------------------
     @classmethod
@@ -100,3 +123,12 @@ class Module:
                 watchers.append(attr)
 
         return commands, watchers
+
+    @classmethod
+    def collect_callbacks(cls) -> List[Dict[str, Any]]:
+        result: List[Dict[str, Any]] = []
+        for attr in dir(cls):
+            meta = getattr(getattr(cls, attr, None), "_callback_meta", None)
+            if meta is not None:
+                result.append({**meta, "attr": attr})
+        return result

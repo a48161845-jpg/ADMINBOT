@@ -3,7 +3,7 @@
 import logging
 import os
 from collections import OrderedDict
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from . import validators as validators_mod
 from .validators import ValidationError, Validator
@@ -20,8 +20,10 @@ class ConfigValue:
         default: Any,
         doc: str = "",
         validator: Optional[Validator] = None,
+        main_only: bool = False,
     ):
         self.key = key
+        self.main_only = main_only      # менять может только главный админ
         self.doc = doc
         self.validator = validator or validators_mod.String()
         try:
@@ -44,6 +46,7 @@ class ModuleConfig:
         self._data: Dict[str, Any] = {}
         self._db = None
         self._env_prefix = ""
+        self.on_change: Optional[Callable[[str], None]] = None   # вызывается после изменения/сброса
 
     # --- подключение к хранилищу (делает загрузчик) ---------------------
     def bind(self, db, module_name: str) -> None:
@@ -85,6 +88,7 @@ class ModuleConfig:
         value = cv.validator.validate(value)  # может бросить ValidationError
         self._data[key] = value
         self._persist(key, value)
+        self._changed(key)
 
     def reset(self, key: str) -> None:
         self._data[key] = self._values[key].default
@@ -92,6 +96,14 @@ class ModuleConfig:
             stored = dict(self._db.get(_CFG_KEY, {}) or {})
             stored.pop(key, None)
             self._db.set(_CFG_KEY, stored)
+        self._changed(key)
+
+    def _changed(self, key: str) -> None:
+        if self.on_change is not None:
+            try:
+                self.on_change(key)
+            except Exception:
+                logger.exception("on_change(%s) упал", key)
 
     def set_from_text(self, key: str, text: str) -> Any:
         self[key] = self._values[key].validator.parse(text)
