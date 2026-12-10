@@ -2,14 +2,15 @@
 """
 ReportCalc — подсчёт процентов по отчётам для Telegram-бота.
 
-Как работает:
-  • Участник присылает отчёт (в ЛС боту ИЛИ в разрешённую группу):
+Как работает (только по команде, на обычные сообщения бот НЕ реагирует):
+  • Участник присылает отчёт (в ЛС боту ИЛИ в одну из разрешённых групп):
         24.11.26
         10 часов смен
         10 выдач
         5 приглашений (2 КП 3 ЗП)
         итог
-  • Бот отвечает ДВУМЯ сообщениями:
+  • Админ отвечает на отчёт командой  .%  (или /pcalc) — бот считает проценты
+    и отвечает на сам отчёт ДВУМЯ сообщениями:
       1) тот же отчёт, у каждой строки дописан её процент, в «итог» — сумма:
             24.11.26
             10 часов смен=350%
@@ -20,8 +21,9 @@ ReportCalc — подсчёт процентов по отчётам для Tele
   • Любые красивые шрифты (𝐊𝐏, ＫＰ, ᴋᴘ, ⓚⓟ и т.п.) распознаются.
   • Выходные (сб/вс): всё ×2, кроме смен — у них своя ставка за час.
   • Донат: монеты 🪙 и евро 💶 (ставки в конфиге).
-  • .%  /  /percent — справка.
-  • /pcalc (ответом на отчёт или с текстом) — ручной подсчёт.
+  • .%  — только подсчёт (ответом на отчёт). Справка — отдельной командой /percent.
+  • Разрешённые группы — настройка «allowed_chats» (можно несколько), общий доступ
+    по участникам группы доступа настраивается в общих настройках бота.
 """
 
 import re
@@ -33,7 +35,7 @@ import unicodedata
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.utils.text_decorations import html_decoration
 
-from core import ConfigValue, Module, ModuleConfig, command, utils, validators, watcher
+from core import ConfigValue, Module, ModuleConfig, command, utils, validators
 
 logger = logging.getLogger(__name__)
 
@@ -89,12 +91,13 @@ class ReportCalcMod(Module):
         self.config = ModuleConfig(
             # ───────── 👥 Доступ
             ConfigValue(
-                "allowed_group",
-                "",
-                "👥 Разрешённая группа — ID или @username.\n"
-                "Бот работает в ней самой и в ЛС только с её участниками "
-                "(отчёты и справка .%). Пусто = отчёты принимаются только в личке от админов бота (ADMIN_IDS).",
-                validator=V.String(),
+                "allowed_chats",
+                [],
+                "👥 Разрешённые чаты — ID или @username (можно несколько).\n"
+                "В этих группах работает подсчёт (.% ответом на отчёт). В личке бот считает для "
+                "админов и участников группы доступа (общие настройки бота). "
+                "Бот должен быть добавлен в чат.",
+                validator=V.IdSeries(),
             ),
             # ───────── 💎 Начисления
             ConfigValue(
@@ -242,18 +245,28 @@ class ReportCalcMod(Module):
             ConfigValue(
                 "help_extra",
                 "",
-                "🖋 Дополнительный текст в конце справки .% (можно HTML).",
+                "🖋 Дополнительный текст в конце справки /percent (можно HTML).",
                 validator=V.String(),
             ),
         )
-        self._members = {}
         self._pack_ids = None
         self._pack_name = None
-        self._gid_cache = (None, None)
-        self._gid_fail = 0.0
+        self._chat_cache = {}          # «@username» → (chat_id, время)
 
     async def on_load(self):
         self._me = await self.bot.me()
+        self._migrate_old_config()
+
+    def _migrate_old_config(self):
+        """Раньше была одна «allowed_group» — переносим её в список allowed_chats."""
+        stored = self.db.get("__config__", {}) or {}
+        old = str(stored.get("allowed_group", "")).strip()
+        if old and "allowed_chats" not in stored:
+            try:
+                self.config["allowed_chats"] = [old]
+                logger.info("ReportCalc: allowed_group «%s» перенесена в allowed_chats", old)
+            except Exception:
+                logger.exception("не удалось перенести allowed_group")
 
     # ---------------------------------------------------------------- config
 
@@ -318,49 +331,27 @@ class ReportCalcMod(Module):
 
     # ---------------------------------------------------------------- access
 
-    @staticmethod
-    def _chat_ref(group):
-        group = str(group).strip()
-        if group.lstrip("-").isdigit():
-            return int(group)
-        return group if group.startswith("@") else "@" + group
-
-    async def _group_id(self):
-        group = str(self.config["allowed_group"]).strip()
-        if not group:
-            return None
-        if self._gid_cache[0] == group and self._gid_cache[1] is not None:
-            return self._gid_cache[1]
-        if time.time() - self._gid_fail < 60:      # не долбим API, если группа недоступна
-            return None
-        try:
-            chat = await self.bot.get_chat(self._chat_ref(group))
-            self._gid_cache = (group, chat.id)
-            return chat.id
-        except Exception as exc:
-            self._gid_fail = time.time()
-            logger.warning("allowed_group не найдена (бот добавлен в группу?): %s", exc)
-            return None
-
-    async def _is_member(self, user_id):
-        if user_id in self.admin_ids:
-            return True
-        group = str(self.config["allowed_group"]).strip()
-        if not group:
-            return False
-        cached = self._members.get(user_id)
-        if cached and time.time() - cached[1] < 600:
-            return cached[0]
-        ok = False
-        try:
-            member = await self.bot.get_chat_member(self._chat_ref(group), user_id)
-            ok = member.status in ("creator", "administrator", "member") or (
-                member.status == "restricted" and bool(getattr(member, "is_member", False))
-            )
-        except Exception as exc:
-            logger.debug("get_chat_member(%s) не удался: %s", user_id, exc)
-        self._members[user_id] = (ok, time.time())
-        return ok
+    async def _allowed_ids(self):
+        """ID всех разрешённых чатов (@username разрешается через API и кешируется)."""
+        ids = set()
+        for entry in self.config["allowed_chats"]:
+            entry = str(entry).strip()
+            if entry.lstrip("-").isdigit():
+                ids.add(int(entry))
+                continue
+            cached = self._chat_cache.get(entry)
+            if cached and (cached[0] is not None or time.time() - cached[1] < 60):
+                if cached[0] is not None:
+                    ids.add(cached[0])
+                continue
+            try:
+                chat = await self.bot.get_chat(entry)
+                self._chat_cache[entry] = (chat.id, time.time())
+                ids.add(chat.id)
+            except Exception as exc:        # не долбим API, если чат недоступен
+                self._chat_cache[entry] = (None, time.time())
+                logger.warning("allowed_chats: чат %s не найден (бот добавлен в чат?): %s", entry, exc)
+        return ids
 
     async def _has_emoji_bonus(self, user_id):
         """Стоит ли у пользователя премиум-эмодзи из нужного пака рядом с ником.
@@ -784,8 +775,9 @@ class ReportCalcMod(Module):
     def _help_text(self):
         r = ["📖 <b>Как считаются проценты</b>", ""]
 
-        r.append("📝 <b>Что прислать</b>")
-        r.append("Отчёт в ЛС или в группу. Пример:")
+        r.append("📝 <b>Как посчитать</b>")
+        r.append("Участник присылает отчёт, а админ <b>отвечает на него командой</b> <code>.%</code> "
+                 "(или <code>/pcalc</code>). Сам по себе бот на сообщения не реагирует. Пример отчёта:")
         sample = "24.11.26\n10 часов смен\n10 выдач\n5 приглашений (2 КП 3 ЗП)\nитог"
         r.append("<code>%s</code>" % utils.escape_html(sample))
         try:
@@ -793,7 +785,7 @@ class ReportCalcMod(Module):
             if res:
                 _, shown = self._report_html(sample, [], res["lines"], res["total"])
                 r.append("")
-                r.append("Я отвечу двумя сообщениями. Первое — отчёт с процентами:")
+                r.append("Бот ответит на отчёт двумя сообщениями. Первое — отчёт с процентами:")
                 r.append("<code>%s</code>" % utils.escape_html(shown))
                 r.append("Второе — подробный расчёт, что и как посчитано.")
         except Exception:
@@ -869,74 +861,34 @@ class ReportCalcMod(Module):
     # ---------------------------------------------------------------- handlers
 
     async def _context_ok(self, message):
-        """Справку и ручной подсчёт можно в разрешённой группе и в личке участникам."""
-        user = message.from_user
-        if user is None:
+        """Личка (доступ уже проверен общим фильтром бота) или одна из разрешённых групп."""
+        if message.from_user is None:
             return False
         if message.chat.type == "private":
-            return await self._is_member(user.id)
-        gid = await self._group_id()
-        return gid is not None and message.chat.id == gid
+            return True
+        return message.chat.id in await self._allowed_ids()
 
-    @watcher()
-    async def watch(self, message):
-        text = utils.text_of(message)
-        if not text or MARK in text:       # свои расчёты не обрабатываем (защита от цикла)
-            return
-
-        user = message.from_user
-        if user is None or user.is_bot:
-            return
-
-        gid = await self._group_id()
-        in_group = gid is not None and message.chat.id == gid
-        is_pm = message.chat.type == "private"
-        if not (in_group or is_pm):
-            return
-
-        # справка .%  (в Telegram у бота нельзя назвать команду «%», поэтому это текстовый триггер)
-        stripped = text.strip()
-        if stripped == ".%" or stripped.startswith(".% "):
-            if in_group or await self._is_member(user.id):
-                await message.reply(self._help_text(), parse_mode="HTML")
-            return
-
-        # отчёты
-        if utils.is_command_text(text):
-            return
-        if not self._parse(text)["found"]:
-            return
-        if not in_group and not await self._is_member(user.id):
-            return
-
-        bonus_on = await self._has_emoji_bonus(user.id)
-        res = self._calc(text, bonus_on)
-        if not res:
-            return
-        await self._send_result(message, text, utils.entities_of(message), res)
-
-    @command("percent", doc="/percent — 📖 как считаются проценты, ставки и формат отчёта (то же, что .%)")
-    async def percentcmd(self, message):
-        if not await self._context_ok(message):
-            return
-        await message.reply(self._help_text(), parse_mode="HTML")
-
-    @command("pcalc", doc="/pcalc [ответом на отчёт или текст] — 🧮 посчитать проценты вручную")
-    async def pcalc(self, message):
-        if not await self._context_ok(message):
-            return
+    async def _calc_and_send(self, message):
+        """Общая логика .% и /pcalc: отчёт берётся из ответа на сообщение или из текста после команды."""
         reply = message.reply_to_message
         if reply is not None and utils.text_of(reply):
-            raw, ents = utils.text_of(reply), utils.entities_of(reply)
-            uid = reply.from_user.id if reply.from_user else None
+            raw, ents, target = utils.text_of(reply), utils.entities_of(reply), reply
+            uid = reply.from_user.id if reply.from_user and not reply.from_user.is_bot else None
         else:
-            raw, ents, uid = utils.get_args_raw(message), [], None
+            raw, ents, target, uid = utils.get_args_raw(message), utils.entities_of(message), message, None
+            if raw:
+                # entities считаются от начала всего сообщения — со смещением после команды не дружим:
+                # для ручного текста форматирование не переносим
+                ents = []
         if not raw:
             await utils.answer(
                 message,
-                "ℹ️ Ответь этой командой на отчёт или напиши отчёт после неё:\n"
-                "<code>/pcalc 24.11.26\n10 выдач\nитог</code>",
+                "ℹ️ Ответь командой <code>.%</code> на сообщение с отчётом "
+                "или напиши отчёт после команды:\n<code>.% 24.11.26\n10 выдач\nитог</code>",
             )
+            return
+        if MARK in raw:
+            await utils.answer(message, "ℹ️ Это уже расчёт бота — ответь командой на сам отчёт.")
             return
         if uid is None and message.from_user:
             uid = message.from_user.id      # свой текст — бонус по автору команды
@@ -945,4 +897,25 @@ class ReportCalcMod(Module):
         if not res:
             await utils.answer(message, "🤷 Не нашёл в отчёте ничего для подсчёта.")
             return
-        await self._send_result(message, raw, ents, res)
+        await self._send_result(target, raw, ents, res)
+
+    @command(
+        "%", aliases=("процент",),
+        doc=".% — ответом на отчёт: посчитать проценты (справка — /percent)",
+    )
+    async def percent_calc(self, message):
+        if not await self._context_ok(message):
+            return
+        await self._calc_and_send(message)
+
+    @command("percent", doc="/percent — 📖 как считаются проценты, ставки и формат отчёта")
+    async def percentcmd(self, message):
+        if not await self._context_ok(message):
+            return
+        await message.reply(self._help_text(), parse_mode="HTML")
+
+    @command("pcalc", doc="/pcalc [ответом на отчёт или текст] — 🧮 посчитать проценты (то же, что .%)")
+    async def pcalc(self, message):
+        if not await self._context_ok(message):
+            return
+        await self._calc_and_send(message)
