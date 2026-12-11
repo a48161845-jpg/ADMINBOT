@@ -59,6 +59,128 @@ _LAT2CYR = str.maketrans({
 _NUM = r"(\d+(?:[.,]\d+)?)"
 _SPECIAL_FLOOD_MODES = ("давай поженимся", "разведемся", "бункер")
 
+# ── распознавание времени. Всё, что нашли, превращается в часы (дробные — можно)
+_RANGE_HHMM = re.compile(                     # 10:00-20:00, 10.00–20.30, 22:00 до 6:00
+    r"(?<![\d:.,])(\d{1,2})[:.](\d{2})\s*(?:-|–|—|до|по)\s*(\d{1,2})[:.](\d{2})(?![\d:])"
+)
+_RANGE_WORDS = re.compile(                    # с 10 до 20, с 10:00 до 20:30, с 10 вечера до 6 утра
+    r"(?<!\w)с(?:о)?\s+(\d{1,2})(?:[:.](\d{2}))?\s*(утра|вечера|дня|ночи)?\s*"
+    r"(?:до|по)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(утра|вечера|дня|ночи)?(?!\d)"
+)
+_BARE_RANGE = re.compile(r"(\d{1,2})\s*[-–—]\s*(\d{1,2})")   # строка целиком: «10-20»
+_HOURS_MIN = re.compile(r"(?<![\w.,])(\d{1,2})\s*ч\s*(\d{1,2})\s*м(?!\w)")   # 10ч30м
+_MINUTES = re.compile(r"(?<![\w.,])(\d{1,3})\s*мин(?:ут\w{0,3})?(?!\w)")     # 30 минут
+_SHIFTS = re.compile(                         # 2 смены по 5 часов
+    r"(?<![\w.,])(\d+)\s*смен\w*\s*(?:по|х|×|\*)\s*(\d+(?:[.,]\d+)?)\s*(?:час\w{0,3}|ч)(?!\w)"
+)
+_HALF_HOUR = re.compile(r"(?<!\w)(полтора\s+час\w{0,3}|полчаса|пол\s+часа)(?!\w)")
+_HOUR_LABEL = re.compile(r"(?:часы|часов|часа|ч|смены|смен)[:.]?")           # «Часы:» на отдельной строке
+
+
+def _period_hour(h, period):
+    """«10 вечера» → 22, «6 утра» → 6."""
+    if period and h < 12 and period.startswith(("веч", "ноч")):
+        return h + 12
+    return h
+
+
+_RANGE_TAIL = ("выходн", "будн", "работал", "смен", "час", "ч", "минут",
+               "утра", "вечера", "дня", "ночи")
+
+
+def _range_tail_ok(word):
+    """После «10-20» может стоять только время/день, но не название начисления."""
+    w = (word or "").lower()
+    return any(w.startswith(t) for t in _RANGE_TAIL)
+
+
+def _bare_range_hours(h1, h2):
+    """«10-20» без «с/до»: считаем сменой только правдоподобный диапазон."""
+    if not (4 <= h1 <= 23 and 0 <= h2 <= 23):
+        return 0.0
+    return _range_hours(h1, 0, h2, 0)
+
+
+def _find_time_ranges(line, looks_like_count=None):
+    """Все диапазоны времени в строке: [(match, часы), ...].
+
+    Одна функция и для подсчёта, и для проверки «это та же смена, просто
+    продублирована в скобках» — чтобы разбор и проверка не расходились."""
+    found = []
+    for m in _RANGE_HHMM.finditer(line):
+        h1, m1, h2, m2 = (int(g) if g else 0 for g in m.groups())
+        hours = _range_hours(h1, m1, h2, m2)
+        if hours:
+            found.append((m, hours))
+    for m in _RANGE_WORDS.finditer(line):
+        tok = re.match(r"[^\W\d_]+", line[m.end():].lstrip())
+        if tok and looks_like_count and looks_like_count(tok.group(0)):
+            continue                                  # «с 1 до 3 зп» — не время
+        h1 = _period_hour(int(m.group(1)), m.group(3))
+        h2 = _period_hour(int(m.group(4)), m.group(6))
+        hours = _range_hours(h1, int(m.group(2) or 0), h2, int(m.group(5) or 0))
+        if hours:
+            found.append((m, hours))
+    for m in _BARE_RANGE.finditer(line):
+        tail = line[m.end():].strip(" \t\r\n.,;:!?()[]«»\"'")
+        word = re.match(r"[^\W\d_]+", tail)
+        if word and not _range_tail_ok(word.group(0)):
+            continue                                  # «5-10 красных» — не время
+        hours = _bare_range_hours(int(m.group(1)), int(m.group(2)))
+        if hours:
+            found.append((m, hours))
+    return found
+
+
+def _plain_hours(text):
+    """«10 часов», «1,5ч», «Часы: 10», «10» — часы без диапазона. None, если не часы."""
+    s = (text or "").strip()
+    s = re.sub(r"^(?:часы|часов|часа|ч|смены|смен)\s*[:=\-–—]?\s*", "", s, flags=re.I)
+    m = re.fullmatch(r"(\d+)\s*ч\s*(\d{1,2})\s*м\.?", s)                     # 10ч30м
+    if m:
+        return int(m.group(1)) + int(m.group(2)) / 60.0
+    m = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(?:час\w{0,3}|ч)\.?\s*"
+                     r"(\d{1,2})\s*мин\w{0,3}\.?", s)                        # 8 часов 30 минут
+    if m:
+        return float(m.group(1).replace(",", ".")) + int(m.group(2)) / 60.0
+    m = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(?:час\w{0,3}|ч)\.?", s)          # 10 часов
+    if m:
+        return float(m.group(1).replace(",", "."))
+    if re.fullmatch(r"\d+(?:[.,]\d+)?", s):                                  # просто число
+        return float(s.replace(",", "."))
+    return None
+
+
+def _only_hours(text):
+    """Если в скобках только время (без начислений) — вернуть его часы, иначе None."""
+    p = (text or "").strip()
+    plain = _plain_hours(p)
+    if plain is not None:
+        return plain
+    ranges = _find_time_ranges(p)
+    if not ranges:
+        return None
+    chars = list(p)
+    for m, _ in ranges:
+        for i in range(m.start(), m.end()):
+            chars[i] = " "
+    leftover = "".join(chars).strip(" \t.,;:!?()[]«»\"'-–—")
+    if leftover:
+        return None                                                        # есть ещё что-то — не только время
+    return sum(h for _, h in ranges)
+
+
+def _range_hours(h1, m1, h2, m2):
+    """Часы между двумя моментами; ночная смена (22:00–06:00) считается через полночь."""
+    start = h1 * 60 + (m1 or 0)
+    end = h2 * 60 + (m2 or 0)
+    if not (0 <= h1 <= 24 and 0 <= h2 <= 24) or end == start:
+        return 0.0
+    if end < start:
+        end += 24 * 60
+    diff = (end - start) / 60.0
+    return diff if 0 < diff <= 24 else 0.0
+
 
 def _norm(s):
     """Приводит любой «шрифт» к обычным строчным буквам. Переносы строк сохраняются."""
@@ -212,7 +334,8 @@ class ReportCalcMod(Module):
             ConfigValue(
                 "emoji_bonus",
                 4,
-                "✨ Бонус — +% за премиум эмодзи (к ставке за час и к видам с бонусом=1).",
+                "✨ Бонус — +% за премиум эмодзи (к ставке за час и к видам с бонусом=1).\n"
+                "Прибавляется после умножения на х2 и сам в выходные не удваивается.",
                 validator=V.Float(),
             ),
             ConfigValue(
@@ -418,6 +541,17 @@ class ReportCalcMod(Module):
             specs.append((al, "issue", None))
         specs.sort(key=lambda s: len(s[0]), reverse=True)
 
+        # слова-начисления: нужны, чтобы «с 1 до 3 зп» не считалось сменой 1–3 часа
+        count_words = set()
+        for al in [a for it in items for a in it["aliases"]] + issue_al:
+            for part in str(al).lower().split():
+                if len(part) >= 2:
+                    count_words.add(part)
+
+        def looks_like_count(word):
+            w = (word or "").lower()
+            return any(w == c or (len(c) >= 3 and w.startswith(c)) for c in count_words)
+
         hour_re = hour_after = None
         if hour_al:
             hour_body = self._alias_re(hour_al)
@@ -429,6 +563,12 @@ class ReportCalcMod(Module):
             hour_after = re.compile(
                 r"(?<!\w)(?:%s)\s*[:=\-–—хx×]?\s*(\d+(?:[.,]\d+)?)(?!\d|[.,]\d|\s*%%)" % hour_body
             )
+            # «Смены: 10» — в этих отчётах «смены» и есть часы
+            shift_label = re.compile(
+                r"(?<!\w)смен\w*\s*[:=\-–—]?\s*(\d+(?:[.,]\d+)?)(?!\d|[.,]\d|\s*%%)"
+            )
+        else:
+            shift_label = None
 
         # донат: сначала все «число слово», потом «слово число» — чтобы
         # «1 монета 100 евро» не склеилось неправильно
@@ -469,8 +609,32 @@ class ReportCalcMod(Module):
                 text,
             ))
 
+        def parse_time(line, rec):
+            """Время в любом виде → часы. Возвращает строку с замазанными находками."""
+            covered = []
+            for m, hours in _find_time_ranges(line, looks_like_count):
+                if any(m.start() < end and m.end() > start for start, end in covered):
+                    continue                          # пересекающиеся диапазоны не суммируем
+                covered.append((m.start(), m.end()))
+                add(rec, "hours", hours)
+                line = blank(line, m)
+            for m in list(_HOURS_MIN.finditer(line)):          # 10ч30м
+                add(rec, "hours", int(m.group(1)) + int(m.group(2)) / 60.0)
+                line = blank(line, m)
+            for m in list(_SHIFTS.finditer(line)):            # 2 смены по 5 часов
+                add(rec, "hours", int(m.group(1)) * float(m.group(2).replace(",", ".")))
+                line = blank(line, m)
+            for m in list(_HALF_HOUR.finditer(line)):
+                add(rec, "hours", 1.5 if m.group(1).startswith("полтора") else 0.5)
+                line = blank(line, m)
+            for m in list(_MINUTES.finditer(line)):           # 30 минут → 0.5 ч
+                add(rec, "hours", int(m.group(1)) / 60.0)
+                line = blank(line, m)
+            return line
+
         def parse_line(line, rec, special_flood=False):
             hit = False
+            line = parse_time(line, rec)
             if hour_re:
                 for m in list(hour_re.finditer(line)):
                     add(rec, "hours", float(m.group(1).replace(",", ".")))
@@ -480,6 +644,11 @@ class ReportCalcMod(Module):
                     add(rec, "hours", float(m.group(1).replace(",", ".")))
                     hit = True
                     line = blank(line, m)
+                if shift_label:
+                    for m in list(shift_label.finditer(line)):
+                        add(rec, "hours", float(m.group(1).replace(",", ".")))
+                        hit = True
+                        line = blank(line, m)
             for kind, rx in don_before + don_after:
                 for m in list(rx.finditer(line)):
                     add(rec, kind, float(m.group(1).replace(",", ".")))
@@ -503,6 +672,7 @@ class ReportCalcMod(Module):
             return hit
 
         per_line = {}
+        expect_hours = False
         for idx, nl in enumerate(nlines):
             if "итог" in re.sub(r"[\W_]+", "", nl):
                 m = re.search(r"(-?\d+(?:[.,]\d+)?)\s*%", nl) or re.search(r"(-?\d+(?:[.,]\d+)?)", nl)
@@ -516,8 +686,16 @@ class ReportCalcMod(Module):
             main = re.sub(r"\([^)]*\)", " ", line)
             rec = new_rec()
             special_flood = has_special_flood(nl)
+            # «Часы» на одной строке, число — на следующей
+            if expect_hours and re.fullmatch(r"\d+(?:[.,]\d+)?", s):
+                add(rec, "hours", float(s.replace(",", ".")))
+            expect_hours = bool(_HOUR_LABEL.fullmatch(s))
             parse_line(main, rec, special_flood)
             for p in paren:
+                pure = _only_hours(p)
+                # «10:00-20:00 (10 часов)», «10 часов (10:00-20:00)» — та же смена, не суммируем
+                if pure is not None and rec["hours"] > 0 and abs(pure - rec["hours"]) < 1e-6:
+                    continue
                 parse_line(p, rec, special_flood)
             if rec["hit"]:
                 rec["has_pct"] = has_pct
@@ -566,7 +744,8 @@ class ReportCalcMod(Module):
     # ---------------------------------------------------------------- calc
 
     def _calc(self, text, bonus_on):
-        """Возвращает {"total", "text" (подробный расчёт), "lines" {номер_строки: %}} или None."""
+        """Возвращает {"total", "text" (подробный расчёт), "lines" {номер_строки: %},
+        "fix" {номер_строки: %}} для строк, где процент уже стоял, или None."""
         p = self._parse(text)
         if not p["found"]:
             return None
@@ -596,8 +775,22 @@ class ReportCalcMod(Module):
         euro_step = float(self.config["euro_step"]) or 100.0
         euro_rate = float(self.config["euro_rate"]) / euro_step      # % за 1 евро
 
-        def item_rate(it):
-            return it["rate"] + (bonus if it["bonus"] and it["rate"] > 0 else 0)
+        def unit_of(it, base_rate=None):
+            """Цена одной единицы: база × х2 (только в выходные) + бонус эмодзи.
+
+            Бонус прибавляется ПОСЛЕ умножения на х2 (20%×2 + 4% = 44%),
+            поэтому в выходные он не удваивается.
+            Возвращает (значение, подпись для разбора)."""
+            base = it["rate"] if base_rate is None else base_rate
+            m = mult if (weekend and it["x2"]) else 1.0
+            b = bonus if (it["bonus"] and base > 0) else 0.0
+            if m != 1 and base:
+                label = "(%s%%×%s" % (fmt(base), fmt(m))
+                label += (" + %s%%" % fmt(b)) if b else ""
+                label += ")"
+            else:
+                label = "%s%%" % fmt(base + b)
+            return base * m + b, label
 
         def value_of(rec):
             v = 0.0
@@ -606,11 +799,10 @@ class ReportCalcMod(Module):
                 if name == "Флуд режим":
                     special_n = min(n, rec["flood_special"])
                     regular_n = n - special_n
-                    special_rate = 100 + (bonus if it["bonus"] else 0)
-                    v += regular_n * item_rate(it) * (mult if it["x2"] else 1.0)
-                    v += special_n * special_rate * (mult if it["x2"] else 1.0)
+                    v += regular_n * unit_of(it)[0]
+                    v += special_n * unit_of(it, base_rate=100)[0]
                 else:
-                    v += n * item_rate(it) * (mult if it["x2"] else 1.0)
+                    v += n * unit_of(it)[0]
             v += rec["issues"] * issue_rate * mult
             v += rec["hours"] * hour_rate
             v += rec["coins"] * coin_rate * dmult
@@ -620,6 +812,9 @@ class ReportCalcMod(Module):
         def mtxt(applied):
             return " × %s" % fmt(mult) if (weekend and applied and mult != 1) else ""
 
+        def issue_label():
+            return "(%s%%×%s)" % (fmt(issue_rate), fmt(mult)) if (weekend and mult != 1) else "%s%%" % fmt(issue_rate)
+
         rows = []
         total = 0.0
 
@@ -627,36 +822,34 @@ class ReportCalcMod(Module):
             n = p["counts"][it["name"]]
             if not n:
                 continue
-            rate = item_rate(it)
             if it["name"] == "Флуд режим":
                 special_n = min(n, p["flood_special"])
                 regular_n = n - special_n
                 if regular_n:
-                    val = regular_n * rate * (mult if it["x2"] else 1.0)
+                    unit, label = unit_of(it)
+                    val = regular_n * unit
                     total += val
-                    rows.append("• %s (обычный): %s × %s%%%s = <b>%s%%</b>" % (
-                        utils.escape_html(it["name"]), fmt(regular_n), fmt(rate),
-                        mtxt(it["x2"]), fmt(val)))
+                    rows.append("• %s (обычный): %s × %s = <b>%s%%</b>" % (
+                        utils.escape_html(it["name"]), fmt(regular_n), label, fmt(val)))
                 if special_n:
-                    special_rate = 100 + (bonus if it["bonus"] else 0)
-                    val = special_n * special_rate * (mult if it["x2"] else 1.0)
+                    unit, label = unit_of(it, base_rate=100)
+                    val = special_n * unit
                     total += val
                     rows.append("• %s (Давай поженимся / Разведёмся / Бункер): "
-                                "%s × %s%%%s = <b>%s%%</b>" % (
-                        utils.escape_html(it["name"]), fmt(special_n),
-                        fmt(special_rate), mtxt(it["x2"]), fmt(val)))
+                                "%s × %s = <b>%s%%</b>" % (
+                        utils.escape_html(it["name"]), fmt(special_n), label, fmt(val)))
             else:
-                val = n * rate * (mult if it["x2"] else 1.0)
+                unit, label = unit_of(it)
+                val = n * unit
                 total += val
-                rows.append("• %s: %s × %s%%%s = <b>%s%%</b>" % (
-                    utils.escape_html(it["name"]), fmt(n), fmt(rate),
-                    mtxt(it["x2"]), fmt(val)))
+                rows.append("• %s: %s × %s = <b>%s%%</b>" % (
+                    utils.escape_html(it["name"]), fmt(n), label, fmt(val)))
 
         if p["issues"]:
             val = p["issues"] * issue_rate * mult
             total += val
-            rows.append("• 📦 Выдачи: %s × %s%%%s = <b>%s%%</b>" % (
-                fmt(p["issues"]), fmt(issue_rate), mtxt(True), fmt(val)))
+            rows.append("• 📦 Выдачи: %s × %s = <b>%s%%</b>" % (
+                fmt(p["issues"]), issue_label(), fmt(val)))
 
         if p["hours"]:
             val = p["hours"] * hour_rate
@@ -688,15 +881,15 @@ class ReportCalcMod(Module):
         if declared is not None and abs(declared - total) > 0.01:
             out.append("⚠️ В отчёте указано %s%%, по расчёту получилось %s%%" % (fmt(declared), fmt(total)))
 
-        line_vals = {}
+        line_vals, fix_vals = {}, {}
         for i, rec in p["lines"].items():
-            if rec["has_pct"]:
-                continue
             v = value_of(rec)
-            if abs(v) > 1e-9:
-                line_vals[i] = v
+            if abs(v) <= 1e-9:
+                continue
+            # у строк, где процент уже стоит, значение не дописываем, а исправляем
+            (fix_vals if rec["has_pct"] else line_vals)[i] = v
 
-        return {"total": total, "text": "\n".join(out), "lines": line_vals}
+        return {"total": total, "text": "\n".join(out), "lines": line_vals, "fix": fix_vals}
 
     # ---------------------------------------------------------------- отчёт с процентами
 
@@ -727,11 +920,33 @@ class ReportCalcMod(Module):
             new_ents.append(e.model_copy(update=update) if update else e)
         return raw[:pos] + ins + raw[pos:], new_ents
 
-    def _report_html(self, raw, ents, line_vals, total):
+    @staticmethod
+    def _replace(raw, ents, start, end, ins):
+        """Заменяет raw[start:end] (позиции в символах) на ins, правя entities."""
+        s16 = len(raw[:start].encode("utf-16-le")) // 2
+        e16 = len(raw[:end].encode("utf-16-le")) // 2
+        ins16 = len(ins.encode("utf-16-le")) // 2
+        delta = ins16 - (e16 - s16)
+        new_ents = []
+        for e in ents:
+            o, l = e.offset, e.length
+            if o + l <= s16:                       # до замены — без изменений
+                new_ents.append(e)
+            elif o >= e16:                         # после замены — сдвиг
+                new_ents.append(e.model_copy(update={"offset": o + delta}))
+            else:                                  # пересекается — растягиваем/сжимаем
+                new_o = min(o, s16)
+                new_end = max(o + l, e16) + delta
+                if new_end > new_o:
+                    new_ents.append(e.model_copy(update={"offset": new_o, "length": new_end - new_o}))
+        return raw[:start] + ins + raw[end:], new_ents
+
+    def _report_html(self, raw, ents, line_vals, total, fix_vals=None):
         """
         Оригинал отчёта (формат сохраняется):
           • у строк с начислениями дописан их процент,
-          • в строку «итог» подставлена сумма.
+          • у строк, где процент уже стоял (отчёт считали раньше), значение исправлено,
+          • в строку «итог» подставлена сумма (или исправлена).
         Возвращает (html, новый_текст).
         """
         raw = raw or ""
@@ -739,6 +954,7 @@ class ReportCalcMod(Module):
         lines = raw.split("\n")
         tpl = self._line_tpl()
         value = "%s%%" % fmt(total)
+        fix_vals = fix_vals or {}
 
         starts, acc = [], 0
         for l in lines:
@@ -753,6 +969,28 @@ class ReportCalcMod(Module):
                 # «итог», «итог:», «итого» — пустые; «итог 450%» — уже заполнен
                 fill = letters.split("итог", 1)[1] in ("", "о")
                 break
+
+        # 1) исправляем проценты, которые уже стоят в отчёте
+        edits = []  # (начало, конец, новый текст)
+        for i, v in fix_vals.items():
+            if i == idx or i >= len(lines):
+                continue
+            m = re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*%\s*$", lines[i])
+            if m:
+                edits.append((starts[i] + m.start(), starts[i] + m.end(), "%s%%" % fmt(v)))
+        if idx is not None and not fill:
+            m = re.search(r"(?<![\d.,])(-?\d+(?:[.,]\d+)?)\s*%?\s*$", lines[idx])
+            if m:
+                edits.append((starts[idx] + m.start(), starts[idx] + m.end(), value))
+
+        if edits:
+            for s, e, txt in sorted(edits, reverse=True):
+                raw, ents = self._replace(raw, ents, s, e, txt)
+            lines = raw.split("\n")
+            starts, acc = [], 0
+            for l in lines:
+                starts.append(acc)
+                acc += len(l) + 1
 
         ins_list = []  # (позиция, текст, расширять_форматирование, порядок при равной позиции)
 
@@ -774,7 +1012,7 @@ class ReportCalcMod(Module):
                 else:
                     ins = tpl.replace("{}", fmt(total))
                 ins_list.append((starts[idx] + len(s), ins, True, 0))
-            # если «итог» уже заполнен — не трогаем
+            # «итог» уже заполнен — значение исправили выше
         else:
             ins_list.append((len(raw.rstrip()), "\nИтог" + tpl.replace("{}", fmt(total)), False, 1))
 
@@ -794,7 +1032,7 @@ class ReportCalcMod(Module):
 
     async def _send_result(self, message, raw, ents, res):
         """Два сообщения: 1) отчёт с процентами, 2) подробный расчёт."""
-        html, new_raw = self._report_html(raw, ents, res["lines"], res["total"])
+        html, new_raw = self._report_html(raw, ents, res["lines"], res["total"], res.get("fix"))
         first = await self._reply_html(message, html, new_raw)
         if self.config["show_breakdown"]:
             await first.reply(res["text"], parse_mode="HTML")
@@ -816,7 +1054,7 @@ class ReportCalcMod(Module):
         try:
             res = self._calc(sample, False)
             if res:
-                _, shown = self._report_html(sample, [], res["lines"], res["total"])
+                _, shown = self._report_html(sample, [], res["lines"], res["total"], res.get("fix"))
                 ex += ["", "Бот ответит двумя сообщениями. Первое — отчёт с процентами:",
                        "<code>%s</code>" % esc(shown), "Второе — подробный расчёт."]
         except Exception:
@@ -851,6 +1089,15 @@ class ReportCalcMod(Module):
             prev = limit
         blocks.append(SEC("⏰ <b>Смены в будни</b> <i>(за каждый час)</i>", rows))
 
+        blocks.append(SEC("⏰ <b>Как понимаю время</b>", [
+            "• <code>10 часов</code>, <code>10ч</code>, <code>1,5 ч</code>, <code>Часы: 8</code>, <code>часов — 8</code>, <code>Смены: 10</code>",
+            "• диапазон: <code>10:00–20:00</code>, <code>10-20</code>, <code>с 10 до 20</code>, "
+            "<code>с 10 вечера до 6 утра</code> (ночная смена считается через полночь)",
+            "• <code>8 часов 30 минут</code>, <code>10ч30м</code>, <code>полчаса</code>, <code>полтора часа</code>",
+            "• <code>2 смены по 5 часов</code> → 10 часов",
+            "• «Часы» на одной строке, число — на следующей.",
+        ]))
+
         blocks.append(SEC("📅 <b>Выходные (сб/вс)</b>", [
             "Всё ×%s, кроме смен." % fmt(self.config["weekend_multiplier"]),
             "Смена — по %s%% за час (без х2)." % fmt(self.config["weekend_hour_rate"]),
@@ -873,6 +1120,9 @@ class ReportCalcMod(Module):
             blocks.append(SEC("✨ <b>Бонус эмодзи</b>", [
                 "+%s%% к ставке, если рядом с ником стоит премиум эмодзи из пака "
                 "<a href=\"https://t.me/addemoji/%s\">%s</a>." % (fmt(self.config["emoji_bonus"]), pack, pack),
+                "Прибавляется после умножения на х2 и сам не удваивается: "
+                "ЗП в выходные = 20%%×2 + %s%% = %s%%." % (
+                    fmt(self.config["emoji_bonus"]), fmt(20 * 2 + float(self.config["emoji_bonus"]))),
                 "Не идёт к донату, выдачам, турнирам и призам за актив.",
             ]))
 

@@ -5,6 +5,7 @@
   и участников «member_groups». Остальным он молчит (в ЛС — отвечает отказом).
 • Реестр пользователей — кто писал боту в ЛС (нужен рассылке) и статистика
   использования команд.
+• Реестр чатов — все группы/каналы, где бот что-то получил (нужен рассылке).
 """
 
 import logging
@@ -12,8 +13,8 @@ import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
-from aiogram import BaseMiddleware, Bot
-from aiogram.types import CallbackQuery, Message, TelegramObject, User
+from aiogram import BaseMiddleware, Bot, F, Router
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message, TelegramObject, User
 
 from . import validators as V
 from .config import ConfigValue, ModuleConfig
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 NAMESPACE = "__bot__"
 _USERS = "users"
 _CMDS = "cmd_usage"
+_CHATS = "chats"
 
 _LOOKS_LIKE_COMMAND = re.compile(r"^\s*[/.](?:[^\W\d_]|%)")
 
@@ -180,6 +182,61 @@ class BotConfig:
             rec["blocked"] = True
             self.db.set(_USERS, users)
 
+    # ---------------------------------------------------------- реестр чатов
+    def chats(self) -> Dict[str, Dict[str, Any]]:
+        """Все группы/каналы, где бот что-то получал: id → {type, title, username, last}."""
+        return self.db.get(_CHATS, {}) or {}
+
+    def register_chat(self, chat) -> None:
+        """Запоминает чат (для рассылки). Личку не трогаем — там реестр пользователей."""
+        if chat is None or getattr(chat, "type", None) == "private":
+            return
+        chats = self.chats()
+        key = str(chat.id)
+        rec = dict(chats.get(key) or {})
+        now = int(time.time())
+        title = getattr(chat, "title", None) or getattr(chat, "full_name", None) or ""
+        username = getattr(chat, "username", None)
+        changed = False
+        if not rec:
+            changed = True
+        if (rec.get("title"), rec.get("username"), rec.get("type")) != (title, username, chat.type):
+            rec["title"], rec["username"], rec["type"] = title, username, chat.type
+            changed = True
+        if now - int(rec.get("last") or 0) > 3600:      # не пишем на диск на каждое сообщение
+            rec["last"] = now
+            changed = True
+        if changed:
+            chats[key] = rec
+            self.db.set(_CHATS, chats)
+
+    def forget_chat(self, chat_id: int) -> None:
+        chats = self.chats()
+        if chats.pop(str(chat_id), None) is not None:
+            self.db.set(_CHATS, chats)
+
+    def rename_chat(self, old_id: int, new_id: int) -> None:
+        """Группа стала супергруппой — Telegram сменил ID."""
+        chats = self.chats()
+        rec = chats.pop(str(old_id), None)
+        if rec is not None:
+            chats[str(new_id)] = rec
+            self.db.set(_CHATS, chats)
+
+    async def seed_chats(self, bot: Bot) -> None:
+        """Добавляет в реестр группы доступа: бот точно в них состоит."""
+        for group in self.config["member_groups"]:
+            try:
+                chat = await bot.get_chat(_chat_ref(str(group)))
+            except Exception as exc:
+                logger.debug("seed_chats: %s недоступен (%s)", group, exc)
+                continue
+            self.register_chat(chat)
+
+    def chat_title(self, chat_id) -> str:
+        rec = self.chats().get(str(chat_id)) or {}
+        return rec.get("title") or rec.get("username") or str(chat_id)
+
     def count_command(self, name: str) -> None:
         if not name:
             return
@@ -218,6 +275,10 @@ class AccessGate(BaseMiddleware):
         user = getattr(event, "from_user", None)
 
         if isinstance(event, Message):
+            # группы и каналы запоминаем для рассылки (личка — в реестре пользователей)
+            if event.chat.type != "private":
+                self.cfg.register_chat(event.chat)
+
             if user is None or user.is_bot:
                 return await handler(event, data)
 
@@ -261,3 +322,31 @@ class AccessGate(BaseMiddleware):
             return None
 
         return await handler(event, data)
+
+
+def build_chat_router(cfg: BotConfig) -> Router:
+    """Служебный роутер: помнит, в каких группах/каналах бот состоит.
+
+    • my_chat_member — бота добавили/выгнали (работает и для каналов);
+    • migrate_to_chat_id — группа стала супергруппой (Telegram сменил ID).
+    """
+
+    router = Router(name="chat-registry")
+
+    @router.my_chat_member()
+    async def on_my_chat_member(event: ChatMemberUpdated) -> None:
+        chat = event.chat
+        if chat.type == "private":
+            return
+        status = getattr(event.new_chat_member, "status", "")
+        if status in ("member", "administrator", "creator"):
+            cfg.register_chat(chat)
+        elif status in ("left", "kicked"):
+            cfg.forget_chat(chat.id)
+
+    @router.message(F.migrate_to_chat_id)
+    async def on_migrate(event: Message) -> None:
+        if event.migrate_to_chat_id:
+            cfg.rename_chat(event.chat.id, event.migrate_to_chat_id)
+
+    return router

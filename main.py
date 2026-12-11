@@ -7,7 +7,7 @@ from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
-from core.botconfig import AccessGate, BotConfig
+from core.botconfig import AccessGate, BotConfig, build_chat_router
 from core.builtin import CORE_COMMANDS, build_router, core_commands
 from core.cfgui import build_cfg_router
 from core.loader import ModuleManager
@@ -62,12 +62,17 @@ async def main() -> None:
     modules_router = Router(name="modules")
     manager.register(modules_router, reserved=CORE_COMMANDS)
     cfg_router, open_panel = build_cfg_router(manager, botcfg)
+    # Первым — служебный роутер: он только запоминает чаты и смену ID групп.
+    dp.include_router(build_chat_router(botcfg))
     dp.include_router(build_router(manager, botcfg, open_panel))
     dp.include_router(cfg_router)
     dp.include_router(modules_router)
 
     me = await bot.me()
     logger.info("Бот @%s запущен", me.username)
+
+    # Группы доступа — заведомо известные чаты (для рассылки).
+    await botcfg.seed_chats(bot)
 
     await manager.start_all()
     await manager.publish_commands(extra=core_commands())

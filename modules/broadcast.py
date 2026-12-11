@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Broadcast — рассылка всем, кто пользовался ботом в личке.
+Broadcast — рассылка в личку всем, кто пользовался ботом, и во все группы/каналы,
+где бот состоит.
 
   /broadcast <текст>     — текст читается вместе с форматированием (жирный, курсив, цитата,
                            спойлер, ссылки, премиум-эмодзи): внутри он превращается в HTML,
@@ -8,8 +9,13 @@ Broadcast — рассылка всем, кто пользовался бото�
   /broadcast (ответом на сообщение) — сообщение копируется как есть: с фото, видео, файлами
                            и любым оформлением.
 
-Перед отправкой бот показывает превью и спрашивает: всем / только мне / отмена.
-Доступно админам бота (/рассылка — то же самое).
+Перед отправкой бот показывает превью и спрашивает: всем / только в личку / только в чаты /
+только мне / отмена. Доступно админам бота (/рассылка — то же самое).
+
+Список групп и каналов бот собирает сам: он запоминает каждый чат, где получил сообщение,
+и ловит «бота добавили в группу» (my_chat_member). Группы доступа из /cfg тоже попадают
+в список. Если бот давно сидит в группе и там ничего не писал — напиши там любую команду,
+и чат появится в рассылке.
 
 Важно: Telegram разрешает ботам отправлять кастомные (премиум) эмодзи только если у бота
 куплен дополнительный username на Fragment. Иначе вместо них придёт обычный эмодзи.
@@ -21,7 +27,12 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramMigrateToChat,
+    TelegramRetryAfter,
+)
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.text_decorations import html_decoration
 
@@ -58,9 +69,24 @@ class BroadcastMod(Module):
         self._running = False
 
     # ------------------------------------------------------------ получатели
-    def _recipients(self) -> List[int]:
+    def _users(self) -> List[int]:
+        """Кто писал боту в личку и ещё не заблокировал его."""
         users = self.botcfg.users()
         return [int(uid) for uid, u in users.items() if u.get("pm") and not u.get("blocked")]
+
+    def _chats(self) -> List[int]:
+        """Все группы и каналы, где бот что-то получал (реестр BotConfig)."""
+        return [int(cid) for cid in self.botcfg.chats()]
+
+    def _targets(self, mode: str) -> List[int]:
+        users, chats = self._users(), self._chats()
+        if mode == "users":
+            return users
+        if mode == "chats":
+            return chats
+        if mode == "me":
+            return []
+        return users + chats
 
     @staticmethod
     def _html_after_command(message) -> str:
@@ -76,7 +102,7 @@ class BroadcastMod(Module):
     # ------------------------------------------------------------ команда
     @command(
         "broadcast", aliases=("рассылка",), access="owner",
-        doc="/broadcast <текст> или ответом на сообщение — рассылка пользователям бота",
+        doc="/broadcast <текст> или ответом на сообщение — рассылка в личку и во все группы",
     )
     async def broadcastcmd(self, message):
         reply = message.reply_to_message
@@ -108,11 +134,18 @@ class BroadcastMod(Module):
                 return
 
         self._pending[uid] = payload
-        total = len(self._recipients())
+        users, chats = len(self._users()), len(self._chats())
+        total = users + chats
+        hint = "" if chats else "\n<i>Групп пока нет: бот запомнит их, как только его добавят в группу.</i>"
         await message.answer(
-            f"👆 Так будет выглядеть рассылка. Получателей: <b>{total}</b>.\nОтправить?",
+            f"👆 Так будет выглядеть рассылка.\n"
+            f"Получателей: <b>{total}</b> — личка {users}, группы/каналы {chats}.{hint}\n"
+            f"Отправить?",
             reply_markup=_kb(
-                [_b(f"✅ Всем ({total})", f"{PFX}:all"), _b("🧪 Только мне", f"{PFX}:me")],
+                [_b(f"✅ Всем ({total})", f"{PFX}:all"),
+                 _b(f"👥 В личку ({users})", f"{PFX}:users")],
+                [_b(f"💬 В чаты ({chats})", f"{PFX}:chats"),
+                 _b("🧪 Только мне", f"{PFX}:me")],
                 [_b("❌ Отмена", f"{PFX}:no")],
             ),
         )
@@ -138,37 +171,55 @@ class BroadcastMod(Module):
             return
 
         self._pending.pop(uid, None)
-        targets = [uid] if action == "me" else self._recipients()
+        targets = [uid] if action == "me" else self._targets(action)
+        if not targets:
+            await call.answer("Некому отправлять: список пуст", show_alert=True)
+            await call.message.edit_text("🫥 Получателей нет — рассылать некому.")
+            return
         await call.answer()
         await call.message.edit_text(f"📤 Отправляю… 0/{len(targets)}")
         asyncio.create_task(self._run(call.message, payload, targets))
 
     # ------------------------------------------------------------ отправка
-    async def _send_one(self, uid: int, payload: Dict[str, Any]) -> None:
+    async def _send_one(self, target: int, payload: Dict[str, Any]) -> None:
+        """target — id пользователя (личка) или id группы/канала (отрицательный)."""
         if payload["kind"] == "copy":
-            await self.bot.copy_message(uid, payload["chat"], payload["mid"])
+            await self.bot.copy_message(target, payload["chat"], payload["mid"])
         else:
-            await self.bot.send_message(uid, payload["html"])
+            await self.bot.send_message(target, payload["html"])
 
     async def _run(self, status, payload: Dict[str, Any], targets: List[int]) -> None:
         self._running = True
-        ok = blocked = failed = 0
+        ok_users = ok_chats = blocked = failed = 0
         delay = float(self.config["delay"])
         try:
-            for i, uid in enumerate(targets, 1):
+            for i, target in enumerate(targets, 1):
                 try:
                     try:
-                        await self._send_one(uid, payload)
+                        await self._send_one(target, payload)
                     except TelegramRetryAfter as exc:
                         await asyncio.sleep(exc.retry_after + 1)
-                        await self._send_one(uid, payload)
-                    ok += 1
+                        await self._send_one(target, payload)
+                    except TelegramMigrateToChat as exc:
+                        # группа стала супергруппой — Telegram сменил id
+                        new_id = int(exc.migrate_to_chat_id)
+                        self.botcfg.rename_chat(target, new_id)
+                        target = new_id
+                        await self._send_one(target, payload)
+                    if target > 0:
+                        ok_users += 1
+                    else:
+                        ok_chats += 1
                 except TelegramForbiddenError:
                     blocked += 1
-                    self.botcfg.mark_blocked(uid)
+                    if target > 0:
+                        self.botcfg.mark_blocked(target)
+                    else:
+                        # бота выгнали из группы (или ему запретили писать)
+                        self.botcfg.forget_chat(target)
                 except Exception as exc:
                     failed += 1
-                    logger.warning("Рассылка: %s не получил (%s)", uid, exc)
+                    logger.warning("Рассылка: %s не получил (%s)", target, exc)
 
                 if i % 25 == 0:
                     try:
@@ -179,10 +230,15 @@ class BroadcastMod(Module):
         finally:
             self._running = False
 
-        self.db.set("last", {"ts": int(time.time()), "ok": ok, "blocked": blocked, "failed": failed})
+        ok = ok_users + ok_chats
+        self.db.set("last", {
+            "ts": int(time.time()), "ok": ok, "ok_users": ok_users, "ok_chats": ok_chats,
+            "blocked": blocked, "failed": failed,
+        })
         try:
             await status.edit_text(
-                f"✅ <b>Рассылка завершена</b>\nДоставлено: <b>{ok}</b>\n"
+                f"✅ <b>Рассылка завершена</b>\n"
+                f"Доставлено: <b>{ok}</b> (личка {ok_users} · чаты {ok_chats})\n"
                 f"Заблокировали бота: {blocked}\nОшибки: {failed}"
             )
         except Exception:
@@ -190,8 +246,13 @@ class BroadcastMod(Module):
 
     def stats_text(self) -> Optional[str]:
         last = self.db.get("last")
+        chats = len(self.botcfg.chats()) if getattr(self, "botcfg", None) else 0
         if not last:
-            return None
+            return f"💬 <b>Чатов в рассылке:</b> {chats}" if chats else None
         when = time.strftime("%d.%m %H:%M", time.localtime(last["ts"]))
-        return (f"📣 <b>Последняя рассылка</b> ({when}): доставлено {last['ok']}, "
-                f"заблокировали {last['blocked']}, ошибок {last['failed']}")
+        extra = ""
+        if "ok_chats" in last:
+            extra = f" (личка {last.get('ok_users', 0)} · чаты {last.get('ok_chats', 0)})"
+        return (f"📣 <b>Последняя рассылка</b> ({when}): доставлено {last['ok']}{extra}, "
+                f"заблокировали {last['blocked']}, ошибок {last['failed']}\n"
+                f"💬 <b>Чатов в рассылке:</b> {chats}")

@@ -217,11 +217,13 @@ def build_router(manager: ModuleManager, botcfg: BotConfig, open_panel) -> Route
         users = botcfg.users()
         pm = [u for u in users.values() if u.get("pm") and not u.get("blocked")]
         blocked = sum(1 for u in users.values() if u.get("blocked"))
+        chats = botcfg.chats()
         blocks = [
             "📊 <b>Статистика бота</b>\n"
             f"👥 Пользователей: <b>{len(users)}</b>\n"
             f"📩 Доступны в ЛС: <b>{len(pm)}</b>"
             + (f" · 🚫 заблокировали: {blocked}" if blocked else "")
+            + (f"\n💬 Групп и каналов в рассылке: <b>{len(chats)}</b>" if chats else "")
         ]
 
         top = sorted(users.items(), key=lambda kv: kv[1].get("uses", 0), reverse=True)[:10]
