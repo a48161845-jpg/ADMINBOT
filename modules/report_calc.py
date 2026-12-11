@@ -384,9 +384,20 @@ class ReportCalcMod(Module):
     # ---------------------------------------------------------------- parsing
 
     @staticmethod
-    def _alias_re(aliases):
+    def _alias_body(alias):
+        """Регулярка одного алиаса.
+
+        У длинных слов («выдач», «монет», «часов») разрешаем падежные окончания,
+        у коротких («кп», «зп», «ч») — только целое слово: иначе «5 красных»
+        засчитывалось как 5 КП (вариант «кр» от латинского «KP»)."""
+        alias = str(alias)
+        body = r"\s+".join(re.escape(p) for p in alias.split())
+        return body + r"\w{0,3}" if len(alias) >= 3 else body + r"(?!\w)"
+
+    @classmethod
+    def _alias_re(cls, aliases):
         aliases = sorted(aliases, key=len, reverse=True)
-        return "|".join(re.escape(a).replace(r"\ ", r"\s+") for a in aliases)
+        return "|".join(cls._alias_body(a) for a in aliases)
 
     def _parse(self, text):
         items = self._items()
@@ -407,10 +418,16 @@ class ReportCalcMod(Module):
             specs.append((al, "issue", None))
         specs.sort(key=lambda s: len(s[0]), reverse=True)
 
-        hour_re = None
+        hour_re = hour_after = None
         if hour_al:
+            hour_body = self._alias_re(hour_al)
+            # «10 часов», «1,5 ч»
             hour_re = re.compile(
-                r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*(?:%s)(?!\w)" % self._alias_re(hour_al)
+                r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*(?:%s)" % hour_body
+            )
+            # «Часы: 10», «часов — 8» (слово, потом число)
+            hour_after = re.compile(
+                r"(?<!\w)(?:%s)\s*[:=\-–—хx×]?\s*(\d+(?:[.,]\d+)?)(?!\d|[.,]\d|\s*%%)" % hour_body
             )
 
         # донат: сначала все «число слово», потом «слово число» — чтобы
@@ -421,9 +438,9 @@ class ReportCalcMod(Module):
                 continue
             body = self._alias_re(words)
             don_before.append((kind, re.compile(
-                r"(?<![\w.,])%s\s*(?:[хx×]\s*)?(?:%s)\w*" % (_NUM, body))))
+                r"(?<![\w.,])%s\s*(?:[хx×]\s*)?(?:%s)" % (_NUM, body))))
             don_after.append((kind, re.compile(
-                r"(?<!\w)(?:%s)\w*\s*[:=\-–—хx×]?\s*%s(?!\d|[.,]\d|\s*%%)" % (body, _NUM))))
+                r"(?<!\w)(?:%s)\s*[:=\-–—хx×]?\s*%s(?!\d|[.,]\d|\s*%%)" % (body, _NUM))))
 
         def new_rec():
             return {"items": {}, "issues": 0.0, "hours": 0.0, "coins": 0.0,
@@ -459,20 +476,24 @@ class ReportCalcMod(Module):
                     add(rec, "hours", float(m.group(1).replace(",", ".")))
                     hit = True
                     line = blank(line, m)
+                for m in list(hour_after.finditer(line)):
+                    add(rec, "hours", float(m.group(1).replace(",", ".")))
+                    hit = True
+                    line = blank(line, m)
             for kind, rx in don_before + don_after:
                 for m in list(rx.finditer(line)):
                     add(rec, kind, float(m.group(1).replace(",", ".")))
                     hit = True
                     line = blank(line, m)
             for al, kind, it in specs:
-                body = re.escape(al).replace(r"\ ", r"\s+")
-                before = re.compile(r"(?<![\w.,])(\d+)\s*(?:[хx×]\s*)?(?:%s)\w*" % body)
+                body = self._alias_body(al)
+                before = re.compile(r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*(?:[хx×]\s*)?(?:%s)" % body)
                 after = re.compile(
-                    r"(?<!\w)(?:%s)\w*\s*[:=\-–—хx×]?\s*(\d+)(?![\d.,]|\s*%%)" % body
+                    r"(?<!\w)(?:%s)\s*[:=\-–—хx×]?\s*(\d+(?:[.,]\d+)?)(?!\d|[.,]\d|\s*%%)" % body
                 )
                 for rx in (before, after):
                     for m in list(rx.finditer(line)):
-                        n = float(m.group(1))
+                        n = float(m.group(1).replace(",", "."))
                         if kind == "item":
                             add(rec, "item", n, it["name"], special_flood)
                         else:
@@ -484,7 +505,7 @@ class ReportCalcMod(Module):
         per_line = {}
         for idx, nl in enumerate(nlines):
             if "итог" in re.sub(r"[\W_]+", "", nl):
-                m = re.search(r"(-?\d+(?:[.,]\d+)?)\s*%", nl)
+                m = re.search(r"(-?\d+(?:[.,]\d+)?)\s*%", nl) or re.search(r"(-?\d+(?:[.,]\d+)?)", nl)
                 if m:
                     declared = float(m.group(1).replace(",", "."))
                 continue
@@ -495,9 +516,9 @@ class ReportCalcMod(Module):
             main = re.sub(r"\([^)]*\)", " ", line)
             rec = new_rec()
             special_flood = has_special_flood(nl)
-            if not parse_line(main, rec, special_flood):
-                for p in paren:
-                    parse_line(p, rec, special_flood)
+            parse_line(main, rec, special_flood)
+            for p in paren:
+                parse_line(p, rec, special_flood)
             if rec["hit"]:
                 rec["has_pct"] = has_pct
                 per_line[idx] = rec
@@ -550,6 +571,13 @@ class ReportCalcMod(Module):
         if not p["found"]:
             return None
         items = self._items()
+        uniq, seen_names = [], set()
+        for it in items:
+            if it["name"] in seen_names:            # одинаковые названия — считаем один раз
+                continue
+            seen_names.add(it["name"])
+            uniq.append(it)
+        items = uniq
         by_name = {it["name"]: it for it in items}
         weekend = p["weekend"]
         bonus = float(self.config["emoji_bonus"]) if bonus_on else 0.0
@@ -722,7 +750,8 @@ class ReportCalcMod(Module):
             letters = re.sub(r"[\W_]+", "", _norm(l))
             if "итог" in letters:
                 idx = i
-                fill = letters.split("итог", 1)[1] == ""
+                # «итог», «итог:», «итого» — пустые; «итог 450%» — уже заполнен
+                fill = letters.split("итог", 1)[1] in ("", "о")
                 break
 
         ins_list = []  # (позиция, текст, расширять_форматирование, порядок при равной позиции)
