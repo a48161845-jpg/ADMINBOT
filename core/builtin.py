@@ -9,6 +9,7 @@ from aiogram.types import BotCommand, Message
 
 from .botconfig import BotConfig
 from .cfgui import show_value as _show
+from .utils import chunk_blocks, section as utils_section
 from .loader import DENIED, ModuleManager
 from .utils import COMMAND_PREFIXES, escape_html, get_args_raw
 from .validators import ValidationError
@@ -68,27 +69,32 @@ def build_router(manager: ModuleManager, botcfg: BotConfig, open_panel) -> Route
 
     @router.message(Command("help", prefix=COMMAND_PREFIXES))
     async def help_(message: Message):
-        if not manager.modules:
-            await message.reply("Ни один модуль не загружен.")
-            return
+        is_admin = bool(message.from_user and botcfg.is_admin(message.from_user.id))
+        blocks = [
+            "📚 <b>Помощь по командам</b>\n<i>Блоки свёрнуты — нажми, чтобы раскрыть.</i>",
+            utils_section("⚙️ <b>Бот</b>", ["/help — эта справка"]
+                          + (["/cfg — настройки кнопками 🔒", "/modules — модули 🔒", "/stats — статистика 🔒"]
+                             if is_admin else [])),
+        ]
 
-        blocks = []
         for loaded in manager.modules.values():
             doc = (loaded.instance.description or (type(loaded.instance).__doc__ or "")).strip().splitlines()
-            title = f"<b>{escape_html(loaded.name)}</b>" + (f" — {escape_html(doc[0])}" if doc else "")
-            rows = [title]
-
+            title = f"🧩 <b>{escape_html(loaded.name)}</b>" + (f" — {escape_html(doc[0])}" if doc else "")
+            rows = []
             for cmd in sorted(loaded.commands, key=lambda c: c["name"]):
-                if cmd["access"] != "all":
+                if cmd["access"] != "all" and not is_admin:
                     continue
                 text = (cmd["doc"] or "").strip().splitlines()
-                rows.append(escape_html(text[0]) if text else f"/{cmd['name']}")
+                line = escape_html(text[0]) if text else f"/{cmd['name']}"
+                rows.append(line + (" 🔒" if cmd["access"] != "all" else ""))
+            if rows:
+                blocks.append(utils_section(title, rows))
 
-            blocks.append("\n".join(rows))
+        if is_admin:
+            blocks.append("<i>🔒 — команды только для админов.</i>")
 
-        text = "\n\n".join(blocks)
-        for i in range(0, len(text), 4000):      # лимит Telegram — 4096 символов
-            await message.reply(text[i:i + 4000])
+        for chunk in chunk_blocks(blocks):
+            await message.reply(chunk)
 
     @router.message(Command("modules", prefix=COMMAND_PREFIXES))
     async def modules(message: Message):
@@ -96,18 +102,18 @@ def build_router(manager: ModuleManager, botcfg: BotConfig, open_panel) -> Route
             await message.reply(DENIED)
             return
 
-        lines = ["🧩 <b>Модули</b>"]
+        blocks = ["🧩 <b>Модули</b>"]
         for loaded in manager.modules.values():
             names = ", ".join(f"/{c['name']}" for c in loaded.commands) or "—"
-            lines.append(
-                f"✅ <b>{escape_html(loaded.name)}</b> "
-                f"<i>({escape_html(loaded.source)})</i>\n   команды: {escape_html(names)}"
-                f"\n   watcher: {'да' if loaded.watchers else 'нет'}"
-            )
+            blocks.append(utils_section(
+                f"✅ <b>{escape_html(loaded.name)}</b> <i>({escape_html(loaded.source)})</i>",
+                [f"команды: {escape_html(names)}", f"watcher: {'да' if loaded.watchers else 'нет'}"],
+            ))
         for name, reason in manager.failed.items():
-            lines.append(f"❌ <b>{escape_html(name)}</b>: {escape_html(reason)}")
+            blocks.append(f"❌ <b>{escape_html(name)}</b>: {escape_html(reason)}")
 
-        await message.reply("\n".join(lines))
+        for chunk in chunk_blocks(blocks):
+            await message.reply(chunk)
 
     @router.message(Command("cfg", prefix=COMMAND_PREFIXES))
     async def cfg(message: Message):
@@ -210,25 +216,31 @@ def build_router(manager: ModuleManager, botcfg: BotConfig, open_panel) -> Route
 
         users = botcfg.users()
         pm = [u for u in users.values() if u.get("pm") and not u.get("blocked")]
-        lines = [
-            "📊 <b>Статистика бота</b>",
-            f"Пользователей: <b>{len(users)}</b>, доступны для рассылки в ЛС: <b>{len(pm)}</b>",
+        blocked = sum(1 for u in users.values() if u.get("blocked"))
+        blocks = [
+            "📊 <b>Статистика бота</b>\n"
+            f"👥 Пользователей: <b>{len(users)}</b>\n"
+            f"📩 Доступны в ЛС: <b>{len(pm)}</b>"
+            + (f" · 🚫 заблокировали: {blocked}" if blocked else "")
         ]
 
         top = sorted(users.items(), key=lambda kv: kv[1].get("uses", 0), reverse=True)[:10]
         top = [(uid, u) for uid, u in top if u.get("uses", 0) > 0]
         if top:
-            lines.append("\n🏆 <b>Кто чаще всего пользуется ботом</b> (команды):")
+            rows = []
             for i, (uid, u) in enumerate(top, 1):
                 uname = f" @{escape_html(u['username'])}" if u.get("username") else ""
-                lines.append(
-                    f"{i}. <a href=\"tg://user?id={uid}\">{escape_html(u.get('name') or uid)}</a>{uname} — {u['uses']}"
+                rows.append(
+                    f"{i}. <a href=\"tg://user?id={uid}\">{escape_html(u.get('name') or uid)}</a>{uname} — <b>{u['uses']}</b>"
                 )
+            blocks.append(utils_section("🏆 <b>Кто чаще пользуется ботом</b> <i>(команды)</i>", rows))
 
-        cmds = sorted(botcfg.command_usage().items(), key=lambda kv: kv[1], reverse=True)[:8]
+        cmds = sorted(botcfg.command_usage().items(), key=lambda kv: kv[1], reverse=True)[:10]
         if cmds:
-            lines.append("\n⌨️ <b>Популярные команды</b>")
-            lines.append(", ".join(f"/{escape_html(n)} — {c}" for n, c in cmds))
+            blocks.append(utils_section(
+                "⌨️ <b>Популярные команды</b>",
+                [f"/{escape_html(n)} — <b>{c}</b>" for n, c in cmds],
+            ))
 
         for loaded in manager.modules.values():
             try:
@@ -237,10 +249,9 @@ def build_router(manager: ModuleManager, botcfg: BotConfig, open_panel) -> Route
                 logger.exception("stats_text упал у %s", loaded.name)
                 continue
             if extra:
-                lines.append("\n" + extra)
+                blocks.append(extra)
 
-        text = "\n".join(lines)
-        for i in range(0, len(text), 4000):
-            await message.reply(text[i:i + 4000])
+        for chunk in chunk_blocks(blocks):
+            await message.reply(chunk)
 
     return router

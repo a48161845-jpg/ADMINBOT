@@ -21,7 +21,8 @@ try:  # Telethon необязателен: без него модуль «Leads�
     from telethon.errors import (
         ApiIdInvalidError, FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
         PhoneCodeInvalidError, PhoneNumberBannedError, PhoneNumberInvalidError,
-        SessionPasswordNeededError,
+        SessionPasswordNeededError, UserNotParticipantError, UsernameInvalidError,
+        UsernameNotOccupiedError,
     )
     from telethon.tl.types import Channel, ChannelParticipantsAdmins, User
     HAVE_TELETHON = True
@@ -350,3 +351,68 @@ class UserBot:
             raise UserBotError(f"не удалось прочитать историю: {type(exc).__name__}: {exc}")
 
         return {"people": people, "scanned": scanned, "skipped_admins": skipped_admins}
+
+    # ------------------------------------------------------------ поиск человека по чатам
+    async def find_user(self, ref: str, chats: List[Any], progress: Optional[Callable] = None) -> Dict[str, Any]:
+        """Проверяет человека (@юзернейм или ID) по списку чатов: состоит ли и когда писал последний раз."""
+        if not self.ready:
+            raise UserBotError(f"юзербот не подключён: {self.reason}")
+        target: Any = int(ref) if ref.lstrip("-").isdigit() else ref
+        try:
+            user = await self.client.get_entity(target)
+        except (UsernameInvalidError, UsernameNotOccupiedError):
+            raise UserBotError("такого юзернейма нет в Telegram")
+        except FloodWaitError as exc:
+            raise UserBotError(f"Telegram просит подождать {exc.seconds} сек.")
+        except ValueError:
+            raise UserBotError("не нашёл такого человека. По ID я могу найти только тех, кого аккаунт юзербота "
+                               "уже видел — пришли @юзернейм")
+        if not isinstance(user, User):
+            raise UserBotError("это не пользователь (канал или группа)")
+
+        results: List[Dict[str, Any]] = []
+        for i, chat in enumerate(chats, 1):
+            item: Dict[str, Any] = {"chat": str(chat), "title": str(chat), "state": "unknown", "admin": False, "last": None}
+            try:
+                ent = await self.entity(chat)
+            except UserBotError:
+                results.append(item)
+                continue
+            item["title"] = getattr(ent, "title", None) or str(chat)
+            if progress is not None:
+                await progress(i, len(chats), item["title"])
+
+            try:
+                try:
+                    perms = await self.client.get_permissions(ent, user)
+                    item["state"] = "in"
+                    item["admin"] = bool(getattr(perms, "is_admin", False))
+                except UserNotParticipantError:
+                    item["state"] = "out"
+                except FloodWaitError:
+                    raise
+                except Exception:
+                    item["state"] = "unknown"
+
+                try:
+                    async for msg in self.client.iter_messages(ent, from_user=user, limit=1):
+                        item["last"] = {
+                            "ts": int(msg.date.timestamp()) if msg.date else 0,
+                            "link": self._msg_link(ent, msg.id),
+                        }
+                except FloodWaitError:
+                    raise
+                except Exception:
+                    pass
+            except FloodWaitError as exc:
+                raise UserBotError(f"Telegram просит подождать {exc.seconds} сек. (лимит запросов), попробуй позже")
+
+            results.append(item)
+            await asyncio.sleep(0.3)
+
+        return {
+            "id": user.id,
+            "name": " ".join(x for x in (user.first_name, user.last_name) if x) or str(user.id),
+            "username": self._username_of(user),
+            "results": results,
+        }

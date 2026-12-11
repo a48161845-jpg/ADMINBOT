@@ -230,6 +230,122 @@ class LeadsMod(Module):
         text, kb = await self._chat_menu()
         await message.answer(text, reply_markup=kb)
 
+    # ------------------------------------------------------------ поиск человека по юзу
+    @staticmethod
+    def _parse_ref(text: str) -> str:
+        """@юзернейм, t.me/юзернейм или ID → строка для поиска; иначе пустая строка."""
+        t = (text or "").strip()
+        m = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{3,31})", t) \
+            or re.fullmatch(r"(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/?", t)
+        if m:
+            return "@" + m.group(1)
+        m = re.fullmatch(r"(?:id\s*)?(\d{7,12})", t, flags=re.I)
+        return m.group(1) if m else ""
+
+    @command("find", aliases=("юз", "найти"), doc="/find @юзернейм — найти человека по всем чатам (где состоит, когда писал)")
+    async def findcmd(self, message):
+        if message.chat.type != "private":
+            await utils.answer(message, "ℹ️ Поиск работает в личке с ботом.")
+            return
+        ref = self._parse_ref(utils.get_args_raw(message))
+        if not ref:
+            await utils.answer(message, "Пришли юзернейм: <code>/find @username</code>\n"
+                                        "Или просто отправь мне <code>@username</code>, ссылку t.me/… или ID.")
+            return
+        await self._do_find(message, ref)
+
+    async def _do_find(self, message, ref: str):
+        if self.ub is None or not self.ub.ready:
+            await message.answer("⚠️ Юзербот не подключён: /userbot", )
+            return
+        chats = self.config["chats"]
+        if not chats:
+            await message.answer("📭 Чаты не добавлены: /cfg → Leads → Чаты для выдачи.")
+            return
+        if self.ub.lock.locked():
+            await message.answer("⏳ Юзербот сейчас занят другим поиском, повтори через минуту.")
+            return
+
+        status = await message.answer(f"🔎 Ищу <code>{utils.escape_html(ref)}</code> в чатах: 0/{len(chats)}…")
+        last_edit = [0.0]
+
+        async def progress(i: int, total: int, title: str):
+            if time.time() - last_edit[0] < 1.0 and i != total:
+                return
+            last_edit[0] = time.time()
+            try:
+                await status.edit_text(
+                    f"🔎 Ищу <code>{utils.escape_html(ref)}</code>\n"
+                    f"Проверяю чат {i}/{total}: <b>{utils.escape_html(title)}</b>"
+                )
+            except Exception:
+                pass
+
+        async with self.ub.lock:
+            try:
+                res = await self.ub.find_user(ref, chats, progress)
+            except UserBotError as exc:
+                await status.edit_text(f"❌ {utils.escape_html(exc)}")
+                return
+
+        text, kb = self._find_result(res, message.from_user.id)
+        await status.edit_text(text, reply_markup=kb)
+
+    def _find_result(self, res: Dict[str, Any], req: int):
+        esc = utils.escape_html
+        pid = res["id"]
+        now = time.time()
+        in_chats = [r for r in res["results"] if r["state"] == "in"]
+        total = len(res["results"])
+
+        head = [f'👤 <a href="tg://user?id={pid}">{esc(res["name"])}</a>'
+                + (f" · <code>@{esc(res['username'])}</code>" if res["username"] else ""),
+                f"🆔 <code>{pid}</code>",
+                f"📍 Состоит в <b>{len(in_chats)}</b> из {total} чатов"]
+
+        marks = []
+        for key, ttl, label in (
+            ("written", self.config["cooldown_days"] * DAY, "✅ уже писали"),
+            ("skipped", self.config["skip_hours"] * 3600, "❌ отмечен «не написал»"),
+            ("empty", self.config["empty_days"] * DAY, "🚫 отмечен «пустой»"),
+        ):
+            ts = (self.db.get(key, {}) or {}).get(str(pid))
+            if ts and now - ts < ttl:
+                marks.append(f"{label} ({_ts(int(ts))})")
+        if marks:
+            head.append("🏷 " + ", ".join(marks))
+
+        rows = []
+        for r in sorted(res["results"], key=lambda r: {"in": 0, "unknown": 1, "out": 2}[r["state"]]):
+            icon = {"in": "✅", "out": "➖", "unknown": "⚠️"}[r["state"]]
+            line = f"{icon} <b>{esc(r['title'])}</b>"
+            if r["state"] == "in":
+                line += " · админ" if r["admin"] else ""
+            elif r["state"] == "out":
+                line += " · не состоит"
+            else:
+                line += " · не удалось проверить"
+            if r["last"]:
+                when = _ts(r["last"]["ts"])
+                line += (f' · писал(а) <a href="{r["last"]["link"]}">{when}</a>' if r["last"]["link"]
+                         else f" · писал(а) {when}")
+            elif r["state"] != "unknown":
+                line += " · сообщений нет"
+            rows.append(line)
+
+        text = "\n".join(head) + "\n\n" + utils.section("💬 <b>По чатам</b>", rows)
+        text += ("\n\n<i>✅ Написал — скрою на %d дн.\n❌ Не написал — останется в выдаче\n"
+                 "🚫 Пустой — не вышло написать, скрою на %d дн.</i>") % (
+            self.config["cooldown_days"], self.config["empty_days"])
+
+        btns = []
+        if res["username"]:
+            btns.append(_btn(f"💬 @{res['username']}", url=f"https://t.me/{res['username']}"))
+        btns.append(_btn("👤 По ID", url=f"tg://user?id={pid}"))
+        kb = _kb(btns, [_btn("✅ Написал", f"{PFX}:w:{req}:{pid}"), _btn("❌ Не написал", f"{PFX}:n:{req}:{pid}")],
+                 [_btn("🚫 Пустой человек", f"{PFX}:e:{req}:{pid}")])
+        return text, kb
+
     @command("leadstats", doc="/leadstats — статистика выдачи людей")
     async def leadstatscmd(self, message):
         full = message.from_user.id in self.admin_ids
@@ -257,25 +373,26 @@ class LeadsMod(Module):
         users, chats = st["users"], st.get("chats", {})
         tot = {k: sum(u.get(k, 0) for u in users.values()) for k in ("requests", "issued", "written", "skipped", "empty")}
         out = [
-            "📊 <b>Выдача людей (Leads)</b>",
-            f"Запросов: <b>{tot['requests']}</b>, выдано: <b>{tot['issued']}</b>, "
-            f"написали: <b>{tot['written']}</b>, не написали: <b>{tot['skipped']}</b>, пустых: <b>{tot['empty']}</b>",
-            "",
-            "🏆 <b>Кто чаще всего пользуется</b> (запросы / выдано / написал):",
+            "📊 <b>Выдача людей (Leads)</b>\n"
+            f"🔎 Запросов: <b>{tot['requests']}</b> · 📨 выдано: <b>{tot['issued']}</b>\n"
+            f"✅ написали: <b>{tot['written']}</b> · ❌ не написали: <b>{tot['skipped']}</b> · 🚫 пустых: <b>{tot['empty']}</b>"
         ]
         top = sorted(users.items(), key=lambda kv: (kv[1]["requests"], kv[1]["issued"]), reverse=True)[:10]
+        rows = []
         for i, (key, u) in enumerate(top, 1):
             uname = f" @{esc(u['username'])}" if u.get("username") else ""
-            out.append(
+            rows.append(
                 f'{i}. <a href="tg://user?id={key}">{esc(u["name"] or key)}</a>{uname} — '
-                f'{u["requests"]} / {u["issued"]} / {u["written"]}'
+                f'🔎{u["requests"]} 📨{u["issued"]} ✅{u["written"]}'
             )
+        out.append(utils.section("🏆 <b>Кто чаще пользуется</b> <i>(запросы · выдано · написал)</i>", rows))
         if chats:
-            out += ["", "💬 <b>По чатам</b> (запросы / выдано / написали):"]
-            for key, c in sorted(chats.items(), key=lambda kv: kv[1]["issued"], reverse=True):
-                out.append(f'• {esc(c.get("title") or key)} (<code>{key}</code>) — '
-                           f'{c["requests"]} / {c["issued"]} / {c["written"]}')
-        return "\n".join(out)
+            rows = [
+                f'{esc(c.get("title") or key)} (<code>{key}</code>) — 🔎{c["requests"]} 📨{c["issued"]} ✅{c["written"]}'
+                for key, c in sorted(chats.items(), key=lambda kv: kv[1]["issued"], reverse=True)
+            ]
+            out.append(utils.section("💬 <b>По чатам</b>", rows))
+        return "\n\n".join(out)
 
     # ------------------------------------------------------------ кнопки
     @callback(PFX)
@@ -689,7 +806,13 @@ class LeadsMod(Module):
         if user is None or message.chat.type != "private" or not message.text:
             return
         st = self._login.get(user.id)
-        if st is None or looks_like_command(message.text) or user.id not in self.admin_ids:
+        if st is None:
+            # просто прислали @юзернейм / ссылку / ID — ищем по чатам
+            ref = self._parse_ref(message.text)
+            if ref and not looks_like_command(message.text):
+                await self._do_find(message, ref)
+            return
+        if looks_like_command(message.text) or user.id not in self.admin_ids:
             return
 
         text = message.text.strip()

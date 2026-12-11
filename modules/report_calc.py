@@ -773,27 +773,29 @@ class ReportCalcMod(Module):
     # ---------------------------------------------------------------- help
 
     def _help_text(self):
-        r = ["📖 <b>Как считаются проценты</b>", ""]
+        Q, SEC = utils.quote, utils.section
+        esc = utils.escape_html
+        blocks = [
+            "📖 <b>Как считаются проценты</b>\n"
+            "Участник присылает отчёт, а админ <b>отвечает на него командой</b> <code>.%</code> "
+            "(или <code>/pcalc</code>). Сам по себе бот на сообщения не реагирует.\n"
+            "<i>Блоки ниже свёрнуты — нажми, чтобы раскрыть.</i>"
+        ]
 
-        r.append("📝 <b>Как посчитать</b>")
-        r.append("Участник присылает отчёт, а админ <b>отвечает на него командой</b> <code>.%</code> "
-                 "(или <code>/pcalc</code>). Сам по себе бот на сообщения не реагирует. Пример отчёта:")
         sample = "24.11.26\n10 часов смен\n10 выдач\n5 приглашений (2 КП 3 ЗП)\nитог"
-        r.append("<code>%s</code>" % utils.escape_html(sample))
+        ex = ["Отчёт:", "<code>%s</code>" % esc(sample)]
         try:
             res = self._calc(sample, False)
             if res:
                 _, shown = self._report_html(sample, [], res["lines"], res["total"])
-                r.append("")
-                r.append("Бот ответит на отчёт двумя сообщениями. Первое — отчёт с процентами:")
-                r.append("<code>%s</code>" % utils.escape_html(shown))
-                r.append("Второе — подробный расчёт, что и как посчитано.")
+                ex += ["", "Бот ответит двумя сообщениями. Первое — отчёт с процентами:",
+                       "<code>%s</code>" % esc(shown), "Второе — подробный расчёт."]
         except Exception:
             logger.exception("help example failed")
-        r.append("Шрифты и оформление не меняются, любые красивые шрифты понимаю.")
-        r.append("")
+        ex.append("Любые красивые шрифты понимаю, оформление не меняю.")
+        blocks.append(SEC("📝 <b>Пример</b>", ex))
 
-        r.append("💎 <b>За единицу</b>")
+        rows = []
         for it in self._items():
             tags = ""
             if it["bonus"] and it["rate"] > 0:
@@ -803,60 +805,52 @@ class ReportCalcMod(Module):
             rate = "%s%%" % fmt(it["rate"])
             if it["name"] == "Флуд режим":
                 rate += " обычно; 100% за Давай поженимся / Разведёмся / Бункер"
-            r.append("• %s — %s%s [%s]" % (
-                utils.escape_html(it["name"]), rate, tags,
-                utils.escape_html(", ".join(it["aliases"]))))
-        r.append("")
+            rows.append("• %s — <b>%s</b>%s [%s]" % (esc(it["name"]), rate, tags, esc(", ".join(it["aliases"]))))
+        blocks.append(SEC("💎 <b>За единицу</b>", rows))
 
-        r.append("📦 <b>Выдачи</b> (ставка зависит от общего числа):")
-        prev = 0
+        rows, prev = [], 0
         for limit, rate in self._tiers(self.config["issue_tiers"]):
             rng = "%s+" % fmt(prev + 1) if limit >= INF else "%s–%s" % (fmt(prev + 1), fmt(limit))
-            r.append("• %s — по %s%%" % (rng, fmt(rate)))
+            rows.append("• %s — по <b>%s%%</b>" % (rng, fmt(rate)))
             prev = limit
-        r.append("")
+        blocks.append(SEC("📦 <b>Выдачи</b> <i>(ставка зависит от общего числа)</i>", rows))
 
-        r.append("⏰ <b>Смены в будни</b> (за каждый час):")
-        prev = 0
+        rows, prev = [], 0
         for limit, rate in self._tiers(self.config["hour_tiers"]):
             rng = "от %s ч" % fmt(prev + 1) if limit >= INF else "%s–%s ч" % (fmt(prev + 1), fmt(limit))
-            r.append("• %s — по %s%%" % (rng, fmt(rate)))
+            rows.append("• %s — по <b>%s%%</b>" % (rng, fmt(rate)))
             prev = limit
-        r.append("")
+        blocks.append(SEC("⏰ <b>Смены в будни</b> <i>(за каждый час)</i>", rows))
 
-        r.append("📅 <b>Выходные (сб/вс)</b>")
-        r.append("Всё ×%s, кроме смен. Смена — по %s%% за час (без х2). "
-                 "Выходной определяется по дате в отчёте (дд.мм.гг или дд.мм)."
-                 % (fmt(self.config["weekend_multiplier"]), fmt(self.config["weekend_hour_rate"])))
-        r.append("")
+        blocks.append(SEC("📅 <b>Выходные (сб/вс)</b>", [
+            "Всё ×%s, кроме смен." % fmt(self.config["weekend_multiplier"]),
+            "Смена — по %s%% за час (без х2)." % fmt(self.config["weekend_hour_rate"]),
+            "Выходной определяется по дате в отчёте (дд.мм.гг или дд.мм).",
+        ]))
 
         step = float(self.config["euro_step"]) or 100.0
-        r.append("🎁 <b>Донат</b>")
-        r.append("Покупай монеты 🪙 / евро 💶 — это дополнительный заработок %:")
-        r.append("• 1 монета 🪙 — <b>%s%%</b>" % fmt(self.config["coin_rate"]))
-        r.append("• %s евро 💶 — <b>%s%%</b>" % (fmt(step), fmt(self.config["euro_rate"])))
-        r.append("В отчёте пиши, например: <code>1 монета</code> или <code>100 евро</code> "
-                 "(понимаю [%s] и [%s]). %s" % (
-                     utils.escape_html(", ".join(self._words("coin_words"))),
-                     utils.escape_html(", ".join(self._words("euro_words"))),
-                     "В выходные х%s." % fmt(self.config["weekend_multiplier"])
-                     if self.config["donate_x2"] else "В выходные не умножается."))
+        blocks.append(SEC("🎁 <b>Донат</b> <i>(монеты 🪙 / евро 💶)</i>", [
+            "• 1 монета 🪙 — <b>%s%%</b>" % fmt(self.config["coin_rate"]),
+            "• %s евро 💶 — <b>%s%%</b>" % (fmt(step), fmt(self.config["euro_rate"])),
+            "В отчёте: <code>1 монета</code> или <code>100 евро</code> (понимаю [%s] и [%s])." % (
+                esc(", ".join(self._words("coin_words"))), esc(", ".join(self._words("euro_words")))),
+            "В выходные х%s." % fmt(self.config["weekend_multiplier"]) if self.config["donate_x2"]
+            else "В выходные не умножается.",
+        ]))
 
         pack = str(self.config["emoji_pack"]).strip()
         if pack:
             pack = pack.rstrip("/").split("/")[-1]
-            r.append("")
-            r.append("✨ <b>Бонус эмодзи</b>")
-            r.append("+%s%% к ставке, если на момент подсчёта рядом с ником стоит премиум эмодзи "
-                     "из пака <a href=\"https://t.me/addemoji/%s\">%s</a>. "
-                     "Не идёт к донату, выдачам, турнирам и призам за актив."
-                     % (fmt(self.config["emoji_bonus"]), pack, pack))
+            blocks.append(SEC("✨ <b>Бонус эмодзи</b>", [
+                "+%s%% к ставке, если рядом с ником стоит премиум эмодзи из пака "
+                "<a href=\"https://t.me/addemoji/%s\">%s</a>." % (fmt(self.config["emoji_bonus"]), pack, pack),
+                "Не идёт к донату, выдачам, турнирам и призам за актив.",
+            ]))
 
         extra = str(self.config["help_extra"]).strip()
         if extra:
-            r.append("")
-            r.append(extra)
-        return "\n".join(r)
+            blocks.append(extra)
+        return "\n\n".join(blocks)
 
     # ---------------------------------------------------------------- handlers
 

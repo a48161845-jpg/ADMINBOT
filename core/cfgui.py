@@ -17,7 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from .botconfig import BotConfig, looks_like_command
 from .config import ConfigValue, ModuleConfig
 from .loader import ModuleManager
-from .utils import escape_html
+from .utils import escape_html, quote
 from .validators import Boolean, Choice, Series, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -170,7 +170,7 @@ def build_cfg_router(manager: ModuleManager, botcfg: BotConfig):
 
         text = (
             f"⚙️ <b>{escape_html(label)} → {escape_html(title_of(cv))}</b>\n\n"
-            f"{escape_html(cv.doc)}\n\n"
+            f"{quote(escape_html(cv.doc), expandable=len(cv.doc) > 250)}\n\n"
             f"<b>Сейчас:</b> {show_value(cv, value)}\n"
             f"<i>Тип: {escape_html(v.kind)}</i>"
         )

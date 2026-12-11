@@ -19,6 +19,35 @@ def escape_html(text: str) -> str:
     return html.escape(str(text), quote=False)
 
 
+def quote(body: str, *, expandable: bool = True) -> str:
+    """Цитата Telegram (HTML). expandable — свёрнутая: видны первые строки, остальное по нажатию.
+    body должен быть уже безопасным HTML."""
+    body = (body or "").strip("\n")
+    if not body:
+        return ""
+    return f"<blockquote{' expandable' if expandable else ''}>{body}</blockquote>"
+
+
+def section(title: str, lines, *, expandable: bool = True) -> str:
+    """Жирный заголовок + цитата со строками (строки — готовый HTML)."""
+    body = "\n".join(lines) if not isinstance(lines, str) else lines
+    return f"{title}\n{quote(body, expandable=expandable)}"
+
+
+def chunk_blocks(blocks, limit: int = 3800):
+    """Склеивает блоки в сообщения не длиннее limit, не разрывая блок (иначе сломаются теги)."""
+    out, cur = [], ""
+    for b in blocks:
+        if cur and len(cur) + len(b) + 2 > limit:
+            out.append(cur)
+            cur = b
+        else:
+            cur = f"{cur}\n\n{b}" if cur else b
+    if cur:
+        out.append(cur)
+    return out
+
+
 def text_of(message: Optional[Message]) -> str:
     """Текст сообщения или подпись к фото/файлу."""
     if message is None:
