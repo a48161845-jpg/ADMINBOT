@@ -39,6 +39,18 @@ def _btn(text: str, data: str = "", url: str = "") -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text[:60], callback_data=data)
 
 
+# Telegram не даёт ставить кнопку tg://user?id=… на человека, которого бот не знает
+# (BUTTON_USER_INVALID), и на того, кто скрыл упоминания (BUTTON_USER_PRIVACY_RESTRICTED).
+# В обоих случаях карточку надо отправить без кнопки «👤 По ID», иначе падает вся отправка.
+_BUTTON_USER_ERRORS = ("BUTTON_USER_INVALID", "BUTTON_USER_PRIVACY_RESTRICTED")
+
+
+def _user_button_error(exc: Exception) -> bool:
+    """Ошибка именно из-за кнопки «По ID», а не из-за текста или разметки."""
+    text = str(exc)
+    return any(code in text for code in _BUTTON_USER_ERRORS)
+
+
 def _kb(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
@@ -288,10 +300,21 @@ class LeadsMod(Module):
                 await status.edit_text(f"❌ {utils.escape_html(exc)}")
                 return
 
-        text, kb = self._find_result(res, message.from_user.id)
-        await status.edit_text(text, reply_markup=kb)
+        await self._show_find(status, res, message.from_user.id)
 
-    def _find_result(self, res: Dict[str, Any], req: int):
+    async def _show_find(self, status, res: Dict[str, Any], req: int) -> None:
+        """Показать карточку /find; если Telegram не даёт кнопку «По ID» — показать без неё."""
+        text, kb = self._find_result(res, req)
+        try:
+            await status.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest as exc:
+            if not _user_button_error(exc):
+                raise
+            # человек незнаком боту / скрыл упоминания — повторяем без кнопки «По ID»
+            text, kb = self._find_result(res, req, with_id_button=False)
+            await status.edit_text(text, reply_markup=kb)
+
+    def _find_result(self, res: Dict[str, Any], req: int, with_id_button: bool = True):
         esc = utils.escape_html
         pid = res["id"]
         now = time.time()
@@ -341,7 +364,8 @@ class LeadsMod(Module):
         btns = []
         if res["username"]:
             btns.append(_btn(f"💬 @{res['username']}", url=f"https://t.me/{res['username']}"))
-        btns.append(_btn("👤 По ID", url=f"tg://user?id={pid}"))
+        if with_id_button:
+            btns.append(_btn("👤 По ID", url=f"tg://user?id={pid}"))
         kb = _kb(btns, [_btn("✅ Написал", f"{PFX}:w:{req}:{pid}"), _btn("❌ Не написал", f"{PFX}:n:{req}:{pid}")],
                  [_btn("🚫 Пустой человек", f"{PFX}:e:{req}:{pid}")])
         return text, kb
@@ -578,7 +602,9 @@ class LeadsMod(Module):
             try:
                 try:
                     await self.bot.send_message(chat_id, text, reply_markup=build(True))
-                except TelegramBadRequest:          # напр. BUTTON_USER_PRIVACY_RESTRICTED — без кнопки по ID
+                except TelegramBadRequest as exc:
+                    if not _user_button_error(exc):
+                        raise
                     await self.bot.send_message(chat_id, text, reply_markup=build(False))
             except Exception:
                 logger.exception("Не удалось отправить карточку %s", pid)
