@@ -2,33 +2,49 @@
 
 Нужен для модуля «Leads»: Bot API не умеет читать историю группы, а аккаунт — умеет.
 
-Настройка (один раз):
-    1. https://my.telegram.org → API development tools → api_id и api_hash
-    2. в .env:  TG_API_ID=...   TG_API_HASH=...
-    3. python userbot_login.py   — вход в аккаунт (номер, код, пароль 2FA); сессия сохранится в data/
+Подключение — прямо в боте: /userbot (api_id/api_hash с my.telegram.org, номер, код, пароль 2FA —
+бот спрашивает всё сам и сохраняет сессию в data/). Либо через .env (TG_API_ID, TG_API_HASH)
+и `python userbot_login.py`.
 """
 
 import asyncio
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+import time
+from typing import Any, Callable, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
 try:  # Telethon необязателен: без него модуль «Leads» просто не работает
     from telethon import TelegramClient
-    from telethon.errors import FloodWaitError, SessionPasswordNeededError
-    from telethon.tl.types import User
+    from telethon.errors import (
+        ApiIdInvalidError, FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
+        PhoneCodeInvalidError, PhoneNumberBannedError, PhoneNumberInvalidError,
+        SessionPasswordNeededError,
+    )
+    from telethon.tl.types import Channel, ChannelParticipantsAdmins, User
     HAVE_TELETHON = True
 except ImportError:  # pragma: no cover
     TelegramClient = None  # type: ignore[assignment]
-    SessionPasswordNeededError = Exception  # type: ignore[assignment,misc]
     HAVE_TELETHON = False
 
 
 class UserBotError(Exception):
     """Понятная пользователю ошибка (показывается в чате)."""
+
+
+def qr_png(url: str) -> bytes:
+    """Картинка QR-кода для входа."""
+    try:
+        import io
+        import qrcode
+    except ImportError:
+        raise UserBotError("для QR-входа нужен пакет qrcode: pip install qrcode[pil]")
+    img = qrcode.make(url, box_size=8, border=3)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def session_path(data_dir: Path) -> str:
@@ -44,15 +60,18 @@ def credentials() -> Optional[tuple]:
 
 
 class UserBot:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, get_creds: Optional[Callable[[], Optional[tuple]]] = None):
         self.data_dir = Path(data_dir)
+        self._get_creds = get_creds or credentials
         self.client: Any = None
         self.me: Any = None
         self.ready = False
         self.reason = "не запущен"
         self._titles: Dict[int, str] = {}
-        self._warmed = False
-        self._qr_login: Any = None
+        self._admins: Dict[int, tuple] = {}
+        self._phone = ""
+        self._code_hash = ""
+        self._qr: Any = None
         self.lock = asyncio.Lock()       # один сканирующий запрос за раз (бережём лимиты)
 
     # ------------------------------------------------------------ жизненный цикл
@@ -60,99 +79,37 @@ class UserBot:
         if not HAVE_TELETHON:
             self.reason = "не установлен Telethon (pip install telethon)"
             return False
-        creds = credentials()
+        creds = self._get_creds()
         if creds is None:
-            self.reason = "в .env не заданы TG_API_ID и TG_API_HASH"
+            self.reason = "не заданы api_id и api_hash — подключи аккаунт командой /userbot"
             return False
+        return await self.open(creds)
 
+    async def open(self, creds: tuple) -> bool:
+        """Создаёт клиент. Если аккаунт уже авторизован — готов к работе, иначе ждёт входа."""
+        if not HAVE_TELETHON:
+            self.reason = "не установлен Telethon (pip install telethon)"
+            return False
+        await self.stop()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.client = TelegramClient(session_path(self.data_dir), creds[0], creds[1])
         try:
             await self.client.connect()
             if not await self.client.is_user_authorized():
-                self.reason = "аккаунт не авторизован — запусти: python userbot_login.py"
-                await self.client.disconnect()
+                self.reason = "аккаунт не подключён — нажми «Подключить аккаунт» в /userbot"
                 return False
-            self.me = await self.client.get_me()
+            await self._finish()
         except Exception as exc:
             logger.exception("Не удалось подключить юзербота")
             self.reason = f"ошибка подключения: {type(exc).__name__}: {exc}"
             return False
+        return True
 
+    async def _finish(self) -> None:
+        self.me = await self.client.get_me()
         self.ready, self.reason = True, "ok"
         logger.info("Юзербот подключён: %s (id %s)", getattr(self.me, "first_name", ""), self.me.id)
         asyncio.create_task(self._warm())
-        return True
-
-    async def begin_qr_login(self) -> str:
-        """Начать QR-вход. Возвращает URL для QR-кода; код/пароль бот не запрашивает."""
-        if not HAVE_TELETHON:
-            raise UserBotError("Не установлен Telethon (pip install telethon).")
-        creds = credentials()
-        if creds is None:
-            raise UserBotError("Сначала укажи TG_API_ID и TG_API_HASH в .env.")
-
-        if self.client is not None:
-            try:
-                await self.client.disconnect()
-            except Exception:
-                pass
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.client = TelegramClient(session_path(self.data_dir), creds[0], creds[1])
-        try:
-            await self.client.connect()
-            if await self.client.is_user_authorized():
-                self.me = await self.client.get_me()
-                self.ready, self.reason = True, "ok"
-                self._qr_login = None
-                asyncio.create_task(self._warm())
-                return ""
-            self._qr_login = await self.client.qr_login()
-            self.ready = False
-            self.reason = "ожидание подтверждения QR-входа"
-            return self._qr_login.url
-        except Exception as exc:
-            self.reason = f"ошибка QR-входа: {type(exc).__name__}: {exc}"
-            try:
-                await self.client.disconnect()
-            except Exception:
-                pass
-            self._qr_login = None
-            raise UserBotError(self.reason)
-
-    async def check_qr_login(self) -> bool:
-        """Проверить QR-вход. True — аккаунт подключён, False — ждём сканирования."""
-        if self.client is None or self._qr_login is None:
-            raise UserBotError("QR-вход не запущен. Начни подключение заново.")
-        try:
-            await self._qr_login.wait(timeout=1)
-        except asyncio.TimeoutError:
-            return False
-        except SessionPasswordNeededError:
-            await self.cancel_qr_login()
-            raise UserBotError(
-                "На аккаунте включена двухэтапная проверка. Для безопасности введи пароль "
-                "локально на сервере командой `python userbot_login.py` — не отправляй его боту."
-            )
-        except Exception as exc:
-            raise UserBotError(f"Не удалось подтвердить QR-вход: {type(exc).__name__}: {exc}")
-
-        self.me = await self.client.get_me()
-        self.ready, self.reason = True, "ok"
-        self._qr_login = None
-        logger.info("Юзербот подключён через QR: %s (id %s)", getattr(self.me, "first_name", ""), self.me.id)
-        asyncio.create_task(self._warm())
-        return True
-
-    async def cancel_qr_login(self) -> None:
-        self._qr_login = None
-        if self.client is not None and not self.ready:
-            try:
-                await self.client.disconnect()
-            except Exception:
-                pass
-            self.client = None
-        self.reason = "QR-вход отменён"
 
     async def stop(self) -> None:
         if self.client is not None:
@@ -162,11 +119,87 @@ class UserBot:
                 pass
         self.ready = False
 
+    # ------------------------------------------------------------ вход в аккаунт (из бота)
+    def _need_client(self) -> None:
+        if self.client is None:
+            raise UserBotError("сначала нужны api_id и api_hash")
+
+    async def login_send_code(self, phone: str) -> None:
+        self._need_client()
+        try:
+            sent = await self.client.send_code_request(phone)
+        except PhoneNumberInvalidError:
+            raise UserBotError("неверный номер телефона (формат: +79991234567)")
+        except PhoneNumberBannedError:
+            raise UserBotError("этот номер заблокирован в Telegram")
+        except ApiIdInvalidError:
+            raise UserBotError("api_id/api_hash не подходят — проверь на my.telegram.org")
+        except FloodWaitError as exc:
+            raise UserBotError(f"Telegram просит подождать {exc.seconds} сек.")
+        self._phone, self._code_hash = phone, sent.phone_code_hash
+
+    async def login_code(self, code: str) -> str:
+        """Возвращает «ok» или «password» (нужен пароль двухфакторной защиты)."""
+        self._need_client()
+        try:
+            await self.client.sign_in(phone=self._phone, code=code, phone_code_hash=self._code_hash)
+        except SessionPasswordNeededError:
+            return "password"
+        except PhoneCodeInvalidError:
+            raise UserBotError("неверный код, попробуй ещё раз")
+        except PhoneCodeExpiredError:
+            raise UserBotError("EXPIRED:код устарел — начни вход заново")
+        except FloodWaitError as exc:
+            raise UserBotError(f"Telegram просит подождать {exc.seconds} сек.")
+        await self._finish()
+        return "ok"
+
+    async def login_password(self, password: str) -> None:
+        self._need_client()
+        try:
+            await self.client.sign_in(password=password)
+        except PasswordHashInvalidError:
+            raise UserBotError("неверный пароль, попробуй ещё раз")
+        except FloodWaitError as exc:
+            raise UserBotError(f"Telegram просит подождать {exc.seconds} сек.")
+        await self._finish()
+
+    async def qr_start(self) -> str:
+        """Начинает вход по QR-коду, возвращает ссылку tg://login?token=…"""
+        self._need_client()
+        self._qr = await self.client.qr_login()
+        return self._qr.url
+
+    async def qr_wait(self, timeout: float = 25) -> str:
+        """«ok» — вошли, «password» — нужен пароль 2FA, «timeout» — QR устарел (нужен qr_refresh)."""
+        try:
+            await self._qr.wait(timeout)
+        except asyncio.TimeoutError:
+            return "timeout"
+        except SessionPasswordNeededError:
+            return "password"
+        except FloodWaitError as exc:
+            raise UserBotError(f"Telegram просит подождать {exc.seconds} сек.")
+        await self._finish()
+        return "ok"
+
+    async def qr_refresh(self) -> str:
+        await self._qr.recreate()
+        return self._qr.url
+
+    async def logout(self) -> None:
+        if self.client is not None:
+            try:
+                await self.client.log_out()
+            except Exception:
+                logger.exception("log_out не удался")
+        self.ready, self.me, self.reason = False, None, "аккаунт вышел — подключи заново: /userbot"
+        self.client = None
+
     async def _warm(self) -> None:
         """Подгружаем диалоги, чтобы Telethon знал access_hash чатов по их ID."""
         try:
             await self.client.get_dialogs()
-            self._warmed = True
         except Exception:
             logger.exception("get_dialogs не удался")
 
@@ -203,6 +236,37 @@ class UserBot:
         return title
 
     # ------------------------------------------------------------ сканирование
+    async def chat_admin_ids(self, ent) -> Set[int]:
+        cached = self._admins.get(ent.id)
+        if cached and time.time() - cached[1] < 600:
+            return cached[0]
+        ids: Set[int] = set()
+        try:
+            async for u in self.client.iter_participants(ent, filter=ChannelParticipantsAdmins):
+                ids.add(u.id)
+        except Exception as exc:
+            logger.warning("Не удалось получить админов чата %s: %s", getattr(ent, "title", ent.id), exc)
+        self._admins[ent.id] = (ids, time.time())
+        return ids
+
+    @staticmethod
+    def _msg_link(ent, mid: int) -> str:
+        username = getattr(ent, "username", None)
+        if username:
+            return f"https://t.me/{username}/{mid}"
+        if isinstance(ent, Channel):
+            return f"https://t.me/c/{ent.id}/{mid}"
+        return ""
+
+    @staticmethod
+    def _username_of(sender) -> str:
+        if sender.username:
+            return sender.username
+        for u in getattr(sender, "usernames", None) or []:
+            if getattr(u, "active", True) and getattr(u, "username", ""):
+                return u.username
+        return ""
+
     async def recent_people(
         self,
         chat: Any,
@@ -212,18 +276,30 @@ class UserBot:
         exclude: Set[int],
         scan_cap: int = 3000,
         max_people: int = 50,
+        skip_admins: bool = True,
+        skip_ids: Optional[Set[int]] = None,
     ) -> Dict[str, Any]:
         """Уникальные авторы последних сообщений чата (новые первыми).
 
         mode="msgs":   читаем последние `count` сообщений и берём людей, которые в них писали (не больше max_people).
         mode="people": набираем `count` последних людей (не из exclude), но не глубже scan_cap сообщений.
+        Пропускаются: боты, удалённые/скам/фейк, сам юзербот, админы чата и skip_ids (админы бота).
         """
         ent = await self.entity(chat)
         limit = count if mode == "msgs" else scan_cap
 
+        skip: Set[int] = set(exclude) | set(skip_ids or ())
+        admins: Set[int] = set()
+        if skip_admins:
+            admins = await self.chat_admin_ids(ent)
+            skip |= admins
+        if self.me is not None:
+            skip.add(self.me.id)
+
         people: List[Dict[str, Any]] = []
         seen: Set[int] = set()
         scanned = 0
+        skipped_admins = 0
 
         try:
             async for msg in self.client.iter_messages(ent, limit=limit):
@@ -234,6 +310,10 @@ class UserBot:
                 if not uid or uid in seen:
                     continue
                 seen.add(uid)
+                if uid in skip:
+                    if uid in admins:
+                        skipped_admins += 1
+                    continue
 
                 sender = msg.sender
                 if sender is None:
@@ -241,20 +321,21 @@ class UserBot:
                         sender = await msg.get_sender()
                     except Exception:
                         sender = None
-                if not isinstance(sender, User) or sender.bot or sender.deleted:
+                if not isinstance(sender, User):
                     continue
-                if self.me is not None and sender.id == self.me.id:
-                    continue
-                if sender.id in exclude:
+                if sender.bot or sender.deleted or getattr(sender, "scam", False) or getattr(sender, "fake", False):
                     continue
 
                 text = (msg.raw_text or "").strip().replace("\n", " ")
+                if not text and msg.media:
+                    text = "[медиа]"
                 people.append({
                     "id": sender.id,
                     "name": " ".join(p for p in (sender.first_name, sender.last_name) if p) or str(sender.id),
-                    "username": sender.username or "",
+                    "username": self._username_of(sender),
                     "text": text[:120],
                     "ts": int(msg.date.timestamp()) if msg.date else 0,
+                    "link": self._msg_link(ent, msg.id),
                 })
                 if mode == "people" and len(people) >= count:
                     break
@@ -268,4 +349,4 @@ class UserBot:
             logger.exception("Ошибка чтения истории %s", chat)
             raise UserBotError(f"не удалось прочитать историю: {type(exc).__name__}: {exc}")
 
-        return {"people": people, "scanned": scanned}
+        return {"people": people, "scanned": scanned, "skipped_admins": skipped_admins}

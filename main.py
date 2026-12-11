@@ -6,7 +6,6 @@ import logging
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import ChatMemberUpdated
 
 from core.botconfig import AccessGate, BotConfig
 from core.builtin import CORE_COMMANDS, build_router, core_commands
@@ -56,13 +55,6 @@ async def main() -> None:
 
     manager.discover("modules")
     logger.info("Загружено модулей: %s", ", ".join(manager.modules) or "нет")
-
-    # Запоминаем группы, в которые добавили бота, и исключаем те, откуда его удалили.
-    broadcast_module = manager.modules.get("Broadcast")
-    if broadcast_module is not None:
-        async def track_bot_group_membership(event: ChatMemberUpdated) -> None:
-            broadcast_module.instance.handle_membership_update(event)
-        dp.my_chat_member.register(track_bot_group_membership)
 
     # Порядок важен: aiogram отдаёт событие первому подошедшему обработчику.
     # Сначала команды ядра и панель настроек, затем команды/кнопки модулей, и только

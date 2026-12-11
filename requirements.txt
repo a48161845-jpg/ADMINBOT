@@ -5,8 +5,7 @@ python-dotenv>=1.0
 Pillow>=10.0
 # юзербот для модуля Leads (чтение истории чатов)
 telethon>=1.36
+# QR-код для входа в юзербот
+qrcode[pil]>=7.4
 # необязательно: локальный OCR (дополнительно нужен установленный tesseract-ocr)
 # pytesseract>=0.3.10
-
-# QR-вход Telegram для модуля Leads
-qrcode[pil]>=7.4

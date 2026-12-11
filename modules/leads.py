@@ -3,9 +3,8 @@
 Leads — выдача людей из чатов мафии, которым ещё не писали в личку.
 
 Как работает:
-  • В .env задаются TG_API_ID / TG_API_HASH. Владелец бота подключает аккаунт через QR-код
-    в /leads; при включённой 2FA используется локальный `python userbot_login.py`.
-    Аккаунт должен состоять в нужных чатах.
+  • Аккаунт-«юзербот» подключается прямо в боте: /userbot → «Подключить аккаунт»
+    (бот сам спросит api_id/api_hash, номер, код и пароль 2FA). Аккаунт должен состоять в нужных чатах.
   • В настройках модуля (/cfg → Leads → Чаты) добавляются ID чатов.
   • /leads (в личке с ботом): выбираешь чат → «прочитать сообщения» (до 50 людей из них) или «найти людей» (до 10) →
     число. Бот читает историю чата юзерботом и выдаёт людей — каждого отдельным сообщением,
@@ -15,16 +14,18 @@ Leads — выдача людей из чатов мафии, которым е�
 """
 
 import datetime
-import io
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional
 
 from aiogram.exceptions import TelegramBadRequest
+from core.botconfig import looks_like_command
+import asyncio
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from core import ConfigValue, Module, ModuleConfig, callback, command, utils, validators
-from core.userbot import UserBot, UserBotError
+from core import ConfigValue, Module, ModuleConfig, callback, command, utils, validators, watcher
+from core.userbot import UserBot, UserBotError, credentials, qr_png
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,18 @@ class LeadsMod(Module):
                 validator=V.Integer(minimum=0, maximum=24 * 30),
             ),
             ConfigValue(
+                "empty_days",
+                7,
+                "🚫 На сколько дней скрывать человека после кнопки «Пустой человек» (не удалось написать).",
+                validator=V.Integer(minimum=1, maximum=365),
+            ),
+            ConfigValue(
+                "skip_admins",
+                True,
+                "🛡 Пропускать админов чатов (и админов бота) в выдаче.",
+                validator=V.Boolean(),
+            ),
+            ConfigValue(
                 "batch_size",
                 10,
                 "📨 Сколько людей выдавать за один раз (максимум 10).",
@@ -103,10 +116,12 @@ class LeadsMod(Module):
         )
         self.ub: Optional[UserBot] = None
         self._sessions: Dict[int, Dict[str, Any]] = {}
+        self._login: Dict[int, Dict[str, Any]] = {}
+        self._qr_tasks: Dict[int, Any] = {}
 
     # ------------------------------------------------------------ жизненный цикл
     async def on_load(self):
-        self.ub = UserBot(self.data_dir)
+        self.ub = UserBot(self.data_dir, self._creds)
         ok = await self.ub.start()
         if not ok:
             logger.warning("Leads: юзербот не подключён — %s", self.ub.reason)
@@ -114,6 +129,16 @@ class LeadsMod(Module):
     async def on_unload(self):
         if self.ub is not None:
             await self.ub.stop()
+
+    def _creds(self):
+        """api_id/api_hash: из .env, а если там нет — те, что ввели в боте."""
+        env = credentials()
+        if env:
+            return env
+        saved = self.db.get("creds")
+        if saved and saved.get("id") and saved.get("hash"):
+            return int(saved["id"]), str(saved["hash"])
+        return None
 
     # ------------------------------------------------------------ данные
     def _opts(self, key: str, fallback: List[int], cap: int = 1000000) -> List[int]:
@@ -129,7 +154,12 @@ class LeadsMod(Module):
         now = time.time()
         written = self.db.get("written", {}) or {}
         skipped = self.db.get("skipped", {}) or {}
+        empty = self.db.get("empty", {}) or {}
         cool = self.config["cooldown_days"] * DAY
+        empty_ttl = self.config["empty_days"] * DAY
+        keep_e = {k: v for k, v in empty.items() if now - v < empty_ttl}
+        if len(keep_e) != len(empty):
+            self.db.set("empty", keep_e)
         skip = self.config["skip_hours"] * 3600
 
         keep_w = {k: v for k, v in written.items() if now - v < max(cool, 0)}
@@ -139,18 +169,18 @@ class LeadsMod(Module):
         if len(keep_s) != len(skipped):
             self.db.set("skipped", keep_s)
 
-        return {int(k) for k in keep_w} | {int(k) for k in keep_s}
+        return {int(k) for k in keep_w} | {int(k) for k in keep_s} | {int(k) for k in keep_e}
 
     def _bump(self, user, chat_id: Optional[int], title: str = "", **inc: int) -> None:
         st = self.db.get("stats", None) or {"users": {}, "chats": {}}
         u = st["users"].setdefault(str(user.id), {
-            "name": "", "username": "", "requests": 0, "issued": 0, "written": 0, "skipped": 0,
+            "name": "", "username": "", "requests": 0, "issued": 0, "written": 0, "skipped": 0, "empty": 0,
         })
         u["name"], u["username"] = user.full_name, user.username or ""
         c = None
         if chat_id is not None:
             c = st["chats"].setdefault(str(chat_id), {
-                "title": title, "requests": 0, "issued": 0, "written": 0, "skipped": 0,
+                "title": title, "requests": 0, "issued": 0, "written": 0, "skipped": 0, "empty": 0,
             })
             if title:
                 c["title"] = title
@@ -162,18 +192,14 @@ class LeadsMod(Module):
         self.db.set("stats", st)
 
     # ------------------------------------------------------------ экраны
-    async def _chat_menu(self, uid: Optional[int] = None):
+    async def _chat_menu(self):
         if self.ub is None or not self.ub.ready:
             reason = self.ub.reason if self.ub else "модуль не запущен"
-            kb = None
-            if uid in self.admin_ids:
-                kb = _kb([_btn("👤 Подключить аккаунт по QR", f"{PFX}:qr")])
             return (
-                "⚠️ <b>Аккаунт Telegram не подключён</b>\n"
+                "⚠️ <b>Юзербот не подключён</b>\n"
                 f"{utils.escape_html(reason)}\n\n"
-                "Владелец бота может подключить аккаунт кнопкой ниже. Для QR-входа нужны "
-                "<code>TG_API_ID</code> и <code>TG_API_HASH</code> в .env.",
-                kb,
+                "Подключить аккаунт: /userbot (бот сам спросит данные и код входа).",
+                _kb([_btn("🔑 Подключить аккаунт", f"{PFX}:li")]),
             )
         chats = self.config["chats"]
         if not chats:
@@ -195,20 +221,13 @@ class LeadsMod(Module):
             if "not modified" not in str(exc).lower():
                 logger.warning("edit_text не удался: %s", exc)
 
-    async def _edit_caption(self, call: CallbackQuery, text: str, kb: Optional[InlineKeyboardMarkup] = None):
-        try:
-            await call.message.edit_caption(caption=text, reply_markup=kb)
-        except TelegramBadRequest as exc:
-            if "not modified" not in str(exc).lower():
-                logger.warning("edit_caption не удался: %s", exc)
-
     # ------------------------------------------------------------ команды
     @command("leads", aliases=("выдача",), doc="/leads — выдать людей из чатов, которым ещё не писали (в личке)")
     async def leadscmd(self, message):
         if message.chat.type != "private":
             await utils.answer(message, "ℹ️ Выдача работает в личке с ботом — напиши мне /leads там.")
             return
-        text, kb = await self._chat_menu(message.from_user.id)
+        text, kb = await self._chat_menu()
         await message.answer(text, reply_markup=kb)
 
     @command("leadstats", doc="/leadstats — статистика выдачи людей")
@@ -232,15 +251,15 @@ class LeadsMod(Module):
             return (
                 "📊 <b>Твоя статистика выдачи</b>\n"
                 f"Запросов: <b>{me['requests']}</b>, выдано людей: <b>{me['issued']}</b>, "
-                f"написал: <b>{me['written']}</b>, не написал: <b>{me.get('skipped', 0)}</b>"
+                f"написал: <b>{me['written']}</b>, не написал: <b>{me.get('skipped', 0)}</b>, пустых: <b>{me.get('empty', 0)}</b>"
             )
 
         users, chats = st["users"], st.get("chats", {})
-        tot = {k: sum(u.get(k, 0) for u in users.values()) for k in ("requests", "issued", "written", "skipped")}
+        tot = {k: sum(u.get(k, 0) for u in users.values()) for k in ("requests", "issued", "written", "skipped", "empty")}
         out = [
             "📊 <b>Выдача людей (Leads)</b>",
             f"Запросов: <b>{tot['requests']}</b>, выдано: <b>{tot['issued']}</b>, "
-            f"написали: <b>{tot['written']}</b>, не написали: <b>{tot['skipped']}</b>",
+            f"написали: <b>{tot['written']}</b>, не написали: <b>{tot['skipped']}</b>, пустых: <b>{tot['empty']}</b>",
             "",
             "🏆 <b>Кто чаще всего пользуется</b> (запросы / выдано / написал):",
         ]
@@ -268,81 +287,8 @@ class LeadsMod(Module):
         action = parts[1]
         uid = call.from_user.id
 
-        if action in ("qr", "qr_check", "qr_refresh", "qr_cancel"):
-            if uid not in self.admin_ids:
-                await call.answer("Подключать аккаунт может только владелец бота.", show_alert=True)
-                return
-            if call.message.chat.type != "private":
-                await call.answer("Подключение доступно только в личке с ботом.", show_alert=True)
-                return
-            if self.ub is None:
-                await call.answer("Модуль ещё не запущен.", show_alert=True)
-                return
-
-            if action == "qr_cancel":
-                await self.ub.cancel_qr_login()
-                await self._edit_caption(call, "Подключение отменено. Открой /leads, чтобы начать заново.")
-                await call.answer("Отменено")
-                return
-
-            if action == "qr_check":
-                try:
-                    connected = await self.ub.check_qr_login()
-                except UserBotError as exc:
-                    await self._edit_caption(call, f"⚠️ {utils.escape_html(str(exc))}",
-                                             _kb([_btn("🔄 Начать заново", f"{PFX}:qr")]))
-                    await call.answer("Не удалось завершить вход", show_alert=True)
-                    return
-                if connected:
-                    me = self.ub.me
-                    name = utils.escape_html(getattr(me, "first_name", "Аккаунт"))
-                    await self._edit_caption(call, f"✅ Аккаунт подключён: <b>{name}</b> (ID <code>{me.id}</code>).\nТеперь можно использовать /leads.")
-                    await call.answer("Аккаунт подключён")
-                else:
-                    await call.answer("Пока не подтверждено. Отсканируй QR в Telegram и нажми ещё раз.", show_alert=True)
-                return
-
-            try:
-                qr_url = await self.ub.begin_qr_login()
-                if not qr_url:
-                    me = self.ub.me
-                    await self._edit(call, f"✅ Аккаунт уже подключён: <b>{utils.escape_html(getattr(me, 'first_name', 'Аккаунт'))}</b> (ID <code>{me.id}</code>).")
-                    await call.answer("Уже подключён")
-                    return
-                import qrcode
-                image = qrcode.make(qr_url)
-                stream = io.BytesIO()
-                image.save(stream, format="PNG")
-                photo = BufferedInputFile(stream.getvalue(), filename="telegram_login_qr.png")
-                await call.message.answer_photo(
-                    photo,
-                    caption=("👤 <b>Подключение Telegram</b>\n\n"
-                             "1. Открой Telegram на устройстве, где уже выполнен вход.\n"
-                             "2. Настройки → Устройства → Подключить устройство.\n"
-                             "3. Отсканируй QR-код и подтверди вход.\n\n"
-                             "⚠️ QR-код даёт этому серверу доступ к аккаунту. Сканируй его только "
-                             "если доверяешь серверу. Никому не пересылай QR-код."),
-                    reply_markup=_kb(
-                        [_btn("🔄 Проверить подключение", f"{PFX}:qr_check")],
-                        [_btn("♻️ Новый QR-код", f"{PFX}:qr_refresh")],
-                        [_btn("❌ Отмена", f"{PFX}:qr_cancel")],
-                    ),
-                )
-                await call.answer("QR-код отправлен")
-            except UserBotError as exc:
-                await self._edit(call, f"❌ {utils.escape_html(str(exc))}")
-                await call.answer("Ошибка", show_alert=True)
-            except ImportError:
-                await self._edit(call, "❌ Не установлен пакет qrcode. Выполни: <code>pip install qrcode[pil]</code>")
-                await call.answer("Нет зависимости qrcode", show_alert=True)
-            except Exception as exc:
-                logger.exception("Ошибка создания QR-входа")
-                await self._edit(call, f"❌ Ошибка QR-входа: {utils.escape_html(type(exc).__name__)}")
-                await call.answer("Ошибка QR-входа", show_alert=True)
-            return
-
         if action == "c":                                   # к списку чатов
-            text, kb = await self._chat_menu(uid)
+            text, kb = await self._chat_menu()
             await self._edit(call, text, kb)
             await call.answer()
             return
@@ -410,8 +356,12 @@ class LeadsMod(Module):
             await call.answer()
             return
 
-        if action in ("w", "n"):                            # написал / не написал
+        if action in ("w", "n", "e"):                       # написал / не написал / пустой
             await self._mark(call, action, int(parts[2]), int(parts[3]))
+            return
+
+        if action in ("li", "lo", "lc", "lm"):                    # вход/выход/отмена входа в аккаунт
+            await self._userbot_buttons(call, action)
             return
 
         await call.answer()
@@ -438,6 +388,8 @@ class LeadsMod(Module):
                 res = await self.ub.recent_people(
                     chat, mode="msgs" if mode == "m" else "people", count=n,
                     exclude=self._excluded(), scan_cap=self.config["scan_cap"], max_people=50,
+                    skip_admins=self.config["skip_admins"],
+                    skip_ids=set(self.admin_ids) if self.config["skip_admins"] else set(),
                 )
             except UserBotError as exc:
                 await self._edit(call, f"❌ {utils.escape_html(exc)}",
@@ -477,26 +429,42 @@ class LeadsMod(Module):
         esc = utils.escape_html
 
         for p in batch:
-            link = f'<a href="tg://user?id={p["id"]}">{esc(p["name"])}</a>'
-            uname = f" · @{esc(p['username'])}" if p["username"] else ""
-            lines = [
-                f"👤 {link}{uname}",
-                f"💬 Чат: <b>{esc(sess['title'])}</b> (<code>{sess['chat']}</code>)",
-                f"🕒 Писал(а): {_ts(p['ts'])}",
-            ]
-            if p["text"]:
-                lines.append(f"«{esc(p['text'])}»")
-            rows = []
-            if p["username"]:
-                rows.append([_btn("💬 Открыть профиль", url=f"https://t.me/{p['username']}")])
-            rows.append([
-                _btn("✅ Написал", f"{PFX}:w:{user.id}:{p['id']}"),
-                _btn("❌ Не написал", f"{PFX}:n:{user.id}:{p['id']}"),
+            pid = p["id"]
+            uname = f" · <code>@{esc(p['username'])}</code>" if p["username"] else ""
+            cool, empty_d = self.config["cooldown_days"], self.config["empty_days"]
+            skip_h = self.config["skip_hours"]
+            text = "\n".join([
+                f'👤 <a href="tg://user?id={pid}">{esc(p["name"])}</a>{uname}',
+                f"🆔 <code>{pid}</code> · 💬 {esc(sess['title'])}",
+                "",
+                f"<i>✅ Написал — скрою на {cool} дн.\n"
+                f"❌ Не написал — {'скрою на ' + str(skip_h) + ' ч.' if skip_h else 'останется в выдаче'}\n"
+                f"🚫 Пустой — не вышло написать, скрою на {empty_d} дн.</i>",
             ])
+
+            def build(with_id_button: bool):
+                rows = []
+                links = []
+                if p["username"]:
+                    links.append(_btn(f"💬 @{p['username']}", url=f"https://t.me/{p['username']}"))
+                if with_id_button:
+                    links.append(_btn("👤 По ID", url=f"tg://user?id={pid}"))
+                if links:
+                    rows.append(links)
+                rows.append([
+                    _btn("✅ Написал", f"{PFX}:w:{user.id}:{pid}"),
+                    _btn("❌ Не написал", f"{PFX}:n:{user.id}:{pid}"),
+                ])
+                rows.append([_btn("🚫 Пустой человек", f"{PFX}:e:{user.id}:{pid}")])
+                return InlineKeyboardMarkup(inline_keyboard=rows)
+
             try:
-                await self.bot.send_message(chat_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+                try:
+                    await self.bot.send_message(chat_id, text, reply_markup=build(True))
+                except TelegramBadRequest:          # напр. BUTTON_USER_PRIVACY_RESTRICTED — без кнопки по ID
+                    await self.bot.send_message(chat_id, text, reply_markup=build(False))
             except Exception:
-                logger.exception("Не удалось отправить карточку %s", p["id"])
+                logger.exception("Не удалось отправить карточку %s", pid)
 
         sess["pos"] += len(batch)
         self._bump(user, sess["chat"], sess["title"], issued=len(batch))
@@ -536,6 +504,12 @@ class LeadsMod(Module):
                 self._bump(call.from_user, chat_id, title, written=1)
             days = self.config["cooldown_days"]
             note = f"✅ Написал — скрыт на {days} дн." if days else "✅ Написал"
+        elif action == "e":
+            empty = self.db.get("empty", {}) or {}
+            empty[str(target)] = int(time.time())
+            self.db.set("empty", empty)
+            self._bump(call.from_user, chat_id, title, empty=1)
+            note = f"🚫 Пустой человек — скрыт на {self.config['empty_days']} дн."
         else:
             skipped = self.db.get("skipped", {}) or {}
             skipped[str(target)] = int(time.time())
@@ -549,3 +523,250 @@ class LeadsMod(Module):
         except TelegramBadRequest:
             pass
         await call.answer("Отмечено")
+
+    # ------------------------------------------------------------ подключение аккаунта
+    def _userbot_status(self):
+        ub = self.ub
+        if ub is not None and ub.ready:
+            me = ub.me
+            name = " ".join(x for x in (getattr(me, "first_name", ""), getattr(me, "last_name", "")) if x)
+            text = (f"🤖 <b>Юзербот подключён</b>\n{utils.escape_html(name)} "
+                    f"(<code>{me.id}</code>)")
+            kb = _kb([_btn("🔁 Сменить аккаунт", f"{PFX}:li")], [_btn("🚪 Выйти из аккаунта", f"{PFX}:lo")])
+        else:
+            reason = ub.reason if ub else "модуль не запущен"
+            text = f"🤖 <b>Юзербот не подключён</b>\n{utils.escape_html(reason)}"
+            kb = _kb([_btn("🔑 Подключить аккаунт", f"{PFX}:li")])
+        return text, kb
+
+    @command("userbot", access="owner", doc="/userbot — подключить аккаунт для выдачи людей (в личке)")
+    async def userbotcmd(self, message):
+        if message.chat.type != "private":
+            await utils.answer(message, "ℹ️ Подключение аккаунта — только в личке с ботом.")
+            return
+        text, kb = self._userbot_status()
+        await message.answer(text, reply_markup=kb)
+
+    async def _ask(self, message, text: str, *, cancel: bool = True):
+        kb = _kb([_btn("✖ Отмена", f"{PFX}:lc")]) if cancel else None
+        await message.answer(text, reply_markup=kb)
+
+    async def _userbot_buttons(self, call: CallbackQuery, action: str):
+        uid = call.from_user.id
+        if uid not in self.admin_ids:
+            await call.answer("⛔ Только для админов", show_alert=True)
+            return
+        if call.message.chat.type != "private":
+            await call.answer("Это делается в личке с ботом", show_alert=True)
+            return
+
+        if action == "lc":
+            self._login.pop(uid, None)
+            self._cancel_qr(uid)
+            text, kb = self._userbot_status()
+            await self._edit(call, text, kb)
+            await call.answer("Отменено")
+            return
+
+        if action == "lo":
+            if self.ub is not None:
+                await self.ub.logout()
+            text, kb = self._userbot_status()
+            await self._edit(call, "🚪 Вышли из аккаунта.\n\n" + text, kb)
+            await call.answer()
+            return
+
+        if action == "lm":                                  # выбран способ входа
+            await call.answer()
+            self._cancel_qr(uid)
+            if call.data.endswith(":qr"):
+                self._login[uid] = {"step": "qr"}
+                self._qr_tasks[uid] = asyncio.create_task(self._qr_flow(call.message, uid))
+            else:
+                self._login[uid] = {"step": "phone"}
+                await self._ask(
+                    call.message,
+                    "📱 <b>Вход по коду</b>\n\nПришли номер телефона аккаунта в международном формате, "
+                    "например <code>+79991234567</code>.",
+                )
+            return
+
+        # li — начать вход
+        await call.answer()
+        if self._creds() is None:
+            self._login[uid] = {"step": "api_id"}
+            await self._ask(
+                call.message,
+                "🔑 <b>Подключение аккаунта</b>\n\n"
+                "Сначала нужны данные приложения: зайди на https://my.telegram.org → API development tools "
+                "и создай приложение. Пришли мне <b>api_id</b> (число).",
+            )
+        else:
+            self._login[uid] = {"step": "method"}
+            await self._ask_method(call.message)
+
+    async def _ask_method(self, message):
+        await message.answer(
+            "🔑 <b>Как войти в аккаунт?</b>\n\n"
+            "📱 <b>По коду</b> — номер телефона, код из Telegram (и пароль 2FA, если есть).\n"
+            "📷 <b>По QR-коду</b> — я пришлю картинку, отсканируй её с другого устройства, где аккаунт уже открыт: "
+            "Настройки → Устройства → Подключить устройство.",
+            reply_markup=_kb(
+                [_btn("📱 По коду", f"{PFX}:lm:code"), _btn("📷 По QR-коду", f"{PFX}:lm:qr")],
+                [_btn("✖ Отмена", f"{PFX}:lc")],
+            ),
+        )
+
+    def _cancel_qr(self, uid: int) -> None:
+        task = self._qr_tasks.pop(uid, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _qr_flow(self, message, uid: int) -> None:
+        """Шлёт QR, обновляет его, пока не отсканируют (до ~2 минут)."""
+        old = None
+        cancel_kb = _kb([_btn("✖ Отмена", f"{PFX}:lc")])
+        try:
+            if self.ub.client is None:
+                await self.ub.open(self._creds())
+            url = await self.ub.qr_start()
+            for attempt in range(6):
+                try:
+                    photo = BufferedInputFile(qr_png(url), filename="login.png")
+                    new = await message.answer_photo(
+                        photo,
+                        caption="📷 <b>Отсканируй QR</b> с другого устройства: Настройки → Устройства → "
+                                "Подключить устройство.\nКод обновляется сам, жду до 2 минут.",
+                        reply_markup=cancel_kb,
+                    )
+                except UserBotError as exc:        # нет пакета qrcode — покажем ссылку
+                    new = await message.answer(f"❌ {utils.escape_html(exc)}")
+                    self._login.pop(uid, None)
+                    return
+                if old is not None:
+                    try:
+                        await old.delete()
+                    except Exception:
+                        pass
+                old = new
+
+                result = await self.ub.qr_wait(25)
+                if result == "ok":
+                    await old.delete()
+                    await self._login_done(message, uid)
+                    return
+                if result == "password":
+                    await old.delete()
+                    self._login[uid] = {"step": "password"}
+                    await self._ask(message, "🔐 На аккаунте включена двухфакторная защита. Пришли <b>пароль</b> "
+                                             "(сообщение с ним я удалю).")
+                    return
+                url = await self.ub.qr_refresh()
+
+            if old is not None:
+                await old.delete()
+            self._login.pop(uid, None)
+            await message.answer("⌛ QR не отсканировали. Попробуй снова: /userbot")
+        except asyncio.CancelledError:
+            if old is not None:
+                try:
+                    await old.delete()
+                except Exception:
+                    pass
+        except UserBotError as exc:
+            self._login.pop(uid, None)
+            await message.answer(f"❌ {utils.escape_html(exc)}")
+        except Exception:
+            logger.exception("QR-вход упал")
+            self._login.pop(uid, None)
+            await message.answer("❌ Не получилось войти по QR, подробности в логах.")
+        finally:
+            self._qr_tasks.pop(uid, None)
+
+    @watcher()
+    async def on_login_input(self, message):
+        user = message.from_user
+        if user is None or message.chat.type != "private" or not message.text:
+            return
+        st = self._login.get(user.id)
+        if st is None or looks_like_command(message.text) or user.id not in self.admin_ids:
+            return
+
+        text = message.text.strip()
+        step = st["step"]
+
+        async def drop():
+            try:
+                await message.delete()          # коды и пароли в чате не оставляем
+            except Exception:
+                pass
+
+        try:
+            if step == "api_id":
+                if not text.isdigit():
+                    await message.reply("api_id — это число. Попробуй ещё раз.")
+                    return
+                st.update(step="api_hash", api_id=int(text))
+                await self._ask(message, "Теперь пришли <b>api_hash</b> (длинная строка из букв и цифр).")
+
+            elif step == "api_hash":
+                await drop()
+                if not re.fullmatch(r"[0-9a-fA-F]{32}", text):
+                    await message.answer("api_hash — 32 символа (цифры и буквы a–f). Попробуй ещё раз.")
+                    return
+                creds = (st["api_id"], text)
+                self.db.set("creds", {"id": creds[0], "hash": creds[1]})
+                await self.ub.open(creds)       # создаём клиент (пока без входа)
+                st["step"] = "method"
+                await message.answer("✅ Данные приложения сохранены.")
+                await self._ask_method(message)
+
+            elif step == "phone":
+                await drop()
+                phone = "+" + re.sub(r"\D", "", text)
+                if len(phone) < 8:
+                    await message.answer("Не похоже на номер. Формат: <code>+79991234567</code>.")
+                    return
+                if self.ub.client is None:
+                    await self.ub.open(self._creds())
+                await self.ub.login_send_code(phone)
+                st["step"] = "code"
+                await self._ask(
+                    message,
+                    "📩 Telegram отправил код в приложение (чат «Telegram»).\n\n"
+                    "Пришли его <b>с разделителями</b>, например <code>1-2-3-4-5</code>: если отправить цифры "
+                    "слитно, Telegram может посчитать код скомпрометированным и отменить вход.",
+                )
+
+            elif step == "code":
+                await drop()
+                code = re.sub(r"\D", "", text)
+                if not code:
+                    await message.answer("Пришли цифры кода, например <code>1-2-3-4-5</code>.")
+                    return
+                result = await self.ub.login_code(code)
+                if result == "password":
+                    st["step"] = "password"
+                    await self._ask(message, "🔐 На аккаунте включена двухфакторная защита. Пришли <b>пароль</b> "
+                                             "(сообщение с ним я удалю).")
+                else:
+                    await self._login_done(message, user.id)
+
+            elif step == "password":
+                await drop()
+                await self.ub.login_password(text)
+                await self._login_done(message, user.id)
+
+        except UserBotError as exc:
+            msg = str(exc)
+            if msg.startswith("EXPIRED:"):
+                st["step"] = "phone"
+                await self._ask(message, f"❌ {utils.escape_html(msg[8:])}. Пришли номер телефона ещё раз.")
+            else:
+                await self._ask(message, f"❌ {utils.escape_html(msg)}")
+
+    async def _login_done(self, message, uid: int):
+        self._login.pop(uid, None)
+        text, kb = self._userbot_status()
+        await message.answer("✅ <b>Аккаунт подключён!</b>\n\n" + text + "\n\nТеперь добавь чаты: /cfg → Leads → Чаты для выдачи, "
+                             "и пользуйся /leads.", reply_markup=kb)
